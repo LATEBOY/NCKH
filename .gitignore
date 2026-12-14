@@ -1,0 +1,28 @@
+# ROS 2 workspace build & external packages (px4_msgs is cloned by scripts/setup_ubuntu_env.sh)
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+ros2_ws/src/px4_msgs/
+
+# Runtime & benchmark logs
+logs/
+benchmark_logs/
+*.log
+
+# Reference archives & large binaries
+TLTK/
+*.zip
+
+# Local agent skills (AGENT_MEMORY.md and GEMINI.md are kept)
+.agent/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+.vscode/
+*.swp

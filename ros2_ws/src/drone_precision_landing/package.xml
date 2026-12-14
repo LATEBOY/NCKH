@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>drone_precision_landing</name>
+  <version>0.1.0</version>
+  <description>Stage A precision landing and multi-pad mapping with PX4 SITL, Gazebo Harmonic, and RArUco/ArUco.</description>
+  <maintainer email="lateboy@example.com">Drone NCKH Team</maintainer>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>px4_msgs</depend>
+  <depend>ros_gz_bridge</depend>
+  <depend>ros_gz_image</depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

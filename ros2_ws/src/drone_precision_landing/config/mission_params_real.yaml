@@ -1,0 +1,85 @@
+# ==============================================================================
+# Configuration for Drone NCKH - Real Hardware (F450 + Pixhawk 6C + Pi 5 + Pi Cam V2)
+# Launch with: ros2 launch drone_precision_landing mission.launch.py use_real:=true
+# ==============================================================================
+
+vision_node:
+  ros__parameters:
+    image_topic: "/camera/image_raw"
+    camera_info_topic: "/camera/camera_info"
+    aruco_dictionary: "DICT_4X4_50"
+    detector_backend: "opencv_raruco"
+    enable_clahe: true
+    enable_pyramid: true
+    publish_debug_image: false          # Save CPU/bandwidth on Pi 5 during flight
+    show_debug_window: false
+
+    # Multi-scale RArUco pad mapping (measure exact printed pad sizes before flight!)
+    large_marker_ids: [1, 2, 3, 4]
+    small_marker_ids: [11, 12, 13, 14]
+    large_marker_size_m: 0.546875
+    small_marker_size_m: 0.15625
+    large_marker_offset_x_m: -0.1582
+    large_marker_offset_y_m: 0.0
+    small_marker_offset_x_m: 0.3105
+    small_marker_offset_y_m: 0.0
+
+    # Fallback intrinsics for Pi Camera V2 (640x480) - replace after camera_calibration
+    fallback_fx: 500.0
+    fallback_fy: 500.0
+    fallback_cx: 320.0
+    fallback_cy: 240.0
+
+    # Camera mount offset relative to F450 center of gravity in Body FRD (m)
+    camera_offset_x_m: 0.08
+    camera_offset_y_m: 0.0
+    camera_offset_z_m: 0.05
+
+    # Stronger EMA smoothing below 1.2 m to suppress ground-effect & frame vibration
+    ema_altitude_threshold_m: 1.2
+    ema_alpha_low_alt: 0.35
+
+landmark_map_node:
+  ros__parameters:
+    moving_average_window: 10
+    min_observations_to_lock: 3
+    target_pad_ids: [1]
+
+mission_state_machine:
+  ros__parameters:
+    # Safe Single-Pad test mode: pilot takes off in Position mode, then switches to Offboard
+    single_pad_mode: true
+    manual_takeoff_handoff: true
+
+    search_altitude_m: 3.0
+    transit_altitude_m: 2.5
+    cruise_speed_mps: 1.0
+    lawnmower_x_min: 0.0
+    lawnmower_x_max: 6.0
+    lawnmower_y_min: 0.0
+    lawnmower_y_max: 6.0
+    lawnmower_lane_spacing_m: 2.0
+    waypoint_tolerance_m: 0.40
+
+    # Conservative outer-loop PID for real F450 (accounts for camera->DDS->PX4 latency)
+    kp_xy: 0.45
+    ki_xy: 0.05
+    kd_xy: 0.16
+    max_horiz_vel_mps: 0.35
+    descent_speed_far_mps: 0.35      # Z > 1.5 m
+    descent_speed_near_mps: 0.10     # Z <= 0.6 m (gentle descent in ground effect)
+    align_tolerance_far_m: 0.40
+    align_tolerance_final_m: 0.06    # Relaxed slightly for outdoor wind (6 cm)
+    touchdown_altitude_m: 0.55       # Higher handoff than SITL to avoid baro/ground-effect oscillation
+    touchdown_timeout_sec: 8.0
+    stable_hold_sec: 0.5
+    benchmark_csv_path: "/home/pi/drone_logs/landing_benchmark_real.csv"
+    enable_benchmark_log: true
+    benchmark_log_dir: "/home/pi/drone_logs/benchmark_logs"
+    config_tag: "real_test"
+
+    # NEVER use force_disarm in air on real hardware
+    landing_mode: "auto_land"
+    pad_transition_mode: "hover_transit"
+    rearm_wait_sec: 3.0
+    target_pad_sequence: [1]

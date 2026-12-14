@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Drone NCKH - Mô phỏng
+Comment=Thiết lập trường hợp & khởi chạy mô phỏng PX4 Gazebo
+Exec=/media/lateboy/PHUC/DRONE_NCKH/scripts/launch_gui.sh
+Path=/media/lateboy/PHUC/DRONE_NCKH
+Terminal=false
+Categories=Development;Science;

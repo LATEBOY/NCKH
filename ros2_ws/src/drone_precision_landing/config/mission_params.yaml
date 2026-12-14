@@ -1,0 +1,83 @@
+# ==============================================================================
+# Configuration for Drone NCKH - Stage A (PX4 SITL + Gazebo Harmonic + ROS 2)
+# ==============================================================================
+
+vision_node:
+  ros__parameters:
+    image_topic: "/camera/image_raw"
+    camera_info_topic: "/camera/camera_info"
+    aruco_dictionary: "DICT_4X4_50"
+    detector_backend: "opencv_raruco"   # Future: "aruco_nano_pybind"
+    enable_clahe: true
+    enable_pyramid: true
+    publish_debug_image: true
+    show_debug_window: true
+
+    # Multi-scale RArUco pad mapping (1.0m x 1.0m pad):
+    # Pad IDs 1-4 use large marker IDs [1, 2, 3, 4] and small marker IDs [11, 12, 13, 14].
+    large_marker_ids: [1, 2, 3, 4]
+    small_marker_ids: [11, 12, 13, 14]
+    large_marker_size_m: 0.546875
+    small_marker_size_m: 0.15625
+    # Offset of marker center relative to pad center (in marker frame X, Y meters)
+    large_marker_offset_x_m: -0.1582
+    large_marker_offset_y_m: 0.0
+    small_marker_offset_x_m: 0.3105
+    small_marker_offset_y_m: 0.0
+
+    # Fallback camera intrinsics if camera_info has not arrived yet (640x480 ~90 deg FOV)
+    fallback_fx: 320.0
+    fallback_fy: 320.0
+    fallback_cx: 320.0
+    fallback_cy: 240.0
+    # Camera mount offset relative to base_link in Body FRD (m)
+    camera_offset_x_m: 0.10
+    camera_offset_y_m: 0.0
+    camera_offset_z_m: 0.05
+
+landmark_map_node:
+  ros__parameters:
+    moving_average_window: 10
+    min_observations_to_lock: 3
+    target_pad_ids: [1, 2, 3, 4]
+
+mission_state_machine:
+  ros__parameters:
+    # Search & flight geometry (PX4 Local NED: Z is negative upward)
+    search_altitude_m: 4.0
+    transit_altitude_m: 3.0
+    cruise_speed_mps: 1.5
+    lawnmower_x_min: 0.0
+    lawnmower_x_max: 10.0
+    lawnmower_y_min: 0.0
+    lawnmower_y_max: 10.0
+    lawnmower_lane_spacing_m: 2.5
+    waypoint_tolerance_m: 0.35
+
+    # Precision landing control (PID in Body/NED frame)
+    kp_xy: 0.65
+    ki_xy: 0.12
+    kd_xy: 0.28
+    max_horiz_vel_mps: 0.50
+    descent_speed_far_mps: 0.45      # Z > 1.5 m
+    descent_speed_near_mps: 0.12     # Z <= 0.6 m (fine-tuning phase: 0.10 - 0.15 m/s)
+    align_tolerance_far_m: 0.35
+    align_tolerance_final_m: 0.04
+    touchdown_altitude_m: 0.58       # Hover height where both RArUco markers stay in FOV
+    touchdown_timeout_sec: 8.0       # Safety timeout if hover alignment cannot converge
+    blind_descent_on_loss: false
+    stable_hold_sec: 0.5
+    benchmark_csv_path: "/media/lateboy/PHUC/DRONE_NCKH/logs/landing_benchmark.csv"
+    enable_benchmark_log: true
+    benchmark_log_dir: "/media/lateboy/PHUC/DRONE_NCKH/benchmark_logs"
+    config_tag: "tuned_a2"
+
+    # Landing & multi-pad transition behavior
+    # "force_disarm" -> VehicleCommand param2=21196 (default in SITL)
+    # "auto_land"    -> PX4 NAV_LAND
+    landing_mode: "auto_land"
+    # "hover_transit" -> climb to transit_altitude_m and go to next pad without disarming
+    # "disarm_rearm"  -> disarm, wait rearm_wait_sec, re-arm & takeoff to next pad
+    pad_transition_mode: "disarm_rearm"
+    rearm_wait_sec: 5.0
+    target_pad_sequence: [1, 2, 3, 4]
