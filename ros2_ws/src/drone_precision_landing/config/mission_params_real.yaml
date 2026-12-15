@@ -7,21 +7,21 @@ vision_node:
   ros__parameters:
     image_topic: "/camera/image_raw"
     camera_info_topic: "/camera/camera_info"
-    aruco_dictionary: "DICT_4X4_50"
+    aruco_dictionary: "DICT_6X6_50"
     detector_backend: "opencv_raruco"
     enable_clahe: true
     enable_pyramid: true
     publish_debug_image: false          # Save CPU/bandwidth on Pi 5 during flight
     show_debug_window: false
 
-    # Multi-scale RArUco pad mapping (measure exact printed pad sizes before flight!)
+    # Concentric nested RArUco pad mapping (measure exact printed pad sizes before flight!)
     large_marker_ids: [1, 2, 3, 4]
     small_marker_ids: [11, 12, 13, 14]
-    large_marker_size_m: 0.546875
-    small_marker_size_m: 0.15625
-    large_marker_offset_x_m: -0.1582
+    large_marker_size_m: 0.75
+    small_marker_size_m: 0.125
+    large_marker_offset_x_m: 0.0
     large_marker_offset_y_m: 0.0
-    small_marker_offset_x_m: 0.3105
+    small_marker_offset_x_m: 0.0
     small_marker_offset_y_m: 0.0
 
     # Fallback intrinsics for Pi Camera V2 (640x480) - replace after camera_calibration
@@ -53,7 +53,8 @@ mission_state_machine:
 
     search_altitude_m: 3.0
     transit_altitude_m: 2.5
-    cruise_speed_mps: 1.0
+    cruise_speed_mps: 0.8
+    climb_speed_mps: 0.6
     lawnmower_x_min: 0.0
     lawnmower_x_max: 6.0
     lawnmower_y_min: 0.0
@@ -65,9 +66,9 @@ mission_state_machine:
     kp_xy: 0.45
     ki_xy: 0.05
     kd_xy: 0.16
-    max_horiz_vel_mps: 0.35
-    descent_speed_far_mps: 0.35      # Z > 1.5 m
-    descent_speed_near_mps: 0.10     # Z <= 0.6 m (gentle descent in ground effect)
+    max_horiz_vel_mps: 0.30
+    descent_speed_far_mps: 0.25      # Z > 1.5 m
+    descent_speed_near_mps: 0.08     # Z <= 0.6 m (gentle descent in ground effect)
     align_tolerance_far_m: 0.40
     align_tolerance_final_m: 0.06    # Relaxed slightly for outdoor wind (6 cm)
     touchdown_altitude_m: 0.55       # Higher handoff than SITL to avoid baro/ground-effect oscillation

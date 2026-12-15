@@ -1,6 +1,6 @@
 # 📒 AGENT_MEMORY — Dự án Drone NCKH
 
-> Cập nhật lần cuối: **08/12/2026**
+> Cập nhật lần cuối: **16/12/2026**
 > File này ghi lại toàn bộ ngữ cảnh, quyết định kỹ thuật, và tiến độ dự án.
 
 ---
@@ -121,6 +121,38 @@ d:\DRONE_NCKH\
     - Thêm `scripts/generate_benchmark_report.py`: xuất bảng `benchmark_summary_table.{md,csv}`, 4 biểu đồ PNG 300 DPI (`plots/`), và báo cáo `Dữ liệu kỹ thuật - <config_tag>_<run_id>.{docx,pdf}`
     - Cách dùng: `python3 scripts/generate_benchmark_report.py --latest` (hoặc `--runs benchmark_logs/<run1> benchmark_logs/<run2>`)
   - Bay thử SITL thu thập log thật (`benchmark_logs/20261208_020012_baseline`): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 0.0367 m`, `Max err_xy = 0.0526 m` (Pad 1: `0.0255 m`, Pad 2: `0.0526 m`, Pad 3: `0.0404 m`, Pad 4: `0.0285 m`) — đạt 3/4 bãi `< 0.05 m`, Pad 2 còn lệch nhẹ `5.26 cm` (kèm 10 lần mất dấu marker); đã xuất đầy đủ Word + PDF + 4 biểu đồ PNG.
+
+### Phiên 6 — 15/12/2026
+- ✅ Thiết lập và chạy thử thành công mô phỏng hoàn chỉnh trên máy Ubuntu 24.04.4 LTS (`trietphan`, workspace `/media/trietphan/Data/Du_An_NCKH/NCKH`) với **ROS 2 Jazzy + Gazebo Harmonic 8.16.0 + PX4 v1.16.0 SITL**:
+  - Cài thêm `ros-jazzy-ros-gz-image`, build & cài `Micro-XRCE-DDS-Agent v2.4.3` (`/usr/local/bin/MicroXRCEAgent`), clone `px4_msgs` nhánh `release/1.16` (khớp PX4 v1.16.0) và build thành công `ros2_ws`.
+  - Gỡ các gói `gz-jetty` xung đột trực tiếp với `gz-harmonic` (gây lỗi `gz-rendering-ogre2` v10 đè v8 và trùng protobuf descriptor).
+  - Cập nhật tương thích PX4 v1.16 & đa máy:
+    - `mission_state_machine.py`: subscribe song song `/fmu/out/vehicle_status` và `/fmu/out/vehicle_status_v1`, bỏ hardcode đường dẫn `/media/lateboy/...` sang đường dẫn tương đối (`logs/`, `benchmark_logs/`).
+    - `mission_params.yaml`: đổi `benchmark_csv_path` và `benchmark_log_dir` sang đường dẫn tương đối.
+    - `gazebo/worlds/landing_arena.sdf`: bổ sung plugin `gz-sim-magnetometer-system` và `<magnetic_field>` (khắc phục `Preflight Fail: Found 0 compass` trên PX4 v1.16).
+    - `scripts/run_sim.sh`: cô lập `PYTHONNOUSERSITE=1` (tránh `numpy 2.x` trong `~/.local` làm hỏng `cv_bridge`), tách `source /opt/ros/jazzy/setup.bash` chỉ cho ROS 2 nodes (tránh `gz_transport_vendor` đè `gz-transport13` của hệ thống), truyền `PX4_GZ_MODELS`, chạy `px4 -d`, và tự động set `NAV_DLL_ACT 0` cho SITL.
+- 📊 Kết quả bay thử thực tế (`benchmark_logs/20261215_233853_tuned_a2`):
+  - **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, đạt **4/4 KPI < 5 cm**:
+    - `Mean err_xy = 0.0227 m (2.27 cm)`, `Max err_xy = 0.0406 m (4.06 cm)`
+    - Pad 1: `0.0159 m` (1.59 cm), Pad 2: `0.0290 m` (2.90 cm), Pad 3: `0.0055 m` (0.55 cm), Pad 4: `0.0406 m` (4.06 cm)
+- ✅ Nâng cấp bãi đáp lên **ArUco lồng đồng tâm (`DICT_6X6_50`)** & làm mượt quá trình đáp (loại bỏ khựng):
+  - `scripts/generate_raruco_pads.py`: lồng mã nhỏ `128 px` (`0.125 m`, ID 11–14) chính giữa ô trắng `192 px` (`2x2` ô trung tâm) của mã lớn `768 px` (`0.75 m`, ID 1–4) tại tâm `(0, 0)`, giữ quiet-zone trắng sạch `128 px` xung quanh.
+  - `aruco_detector.py` & `vision_node.py`: thay hysteresis khóa cứng cũ bằng nội suy tuyến tính liên tục (`blend`) giữa `large` (`z >= 1.50 m`) và `small` (`z <= 0.85 m`), không bỏ frame khi chỉ thấy 1 mã.
+  - `mission_state_machine.py` & `mission_params.yaml` (`config_tag: nested_a2`): thay hạ độ cao bậc thang bằng ramp tuyến tính mượt theo `z` + taper mềm theo `horiz_err`, hạ `touchdown_altitude_m` xuống `0.38 m`, thêm cờ `_recovering_transit` chống ping-pong sau mất dấu.
+  - Build ROS 2 + `5/5` unit/integration tests PASS (`test_concentric_nested_pad_smooth_scale_transition`).
+- 📊 Kết quả bay thử lồng đồng tâm (`benchmark_logs/20261215_235924_nested_a2`):
+  - **4/4 bãi đáp `SUCCESS` (`touchdown_gated`, 0 retry, 4/4 KPI < 5 cm)** với thời gian đáp đồng đều **9.5–10.4 s/bãi**:
+    - `Mean err_xy = 0.0295 m (2.95 cm)`, `Max err_xy = 0.0316 m (3.16 cm)`, độ cao handoff `z = 0.35–0.37 m`
+    - Pad 1: `2.65 cm` (`loss=0`), Pad 2: `3.11 cm` (`loss=1`), Pad 3: `3.16 cm` (`loss=1`), Pad 4: `2.88 cm` (`loss=5`)
+
+### Phiên 7 — 16/12/2026
+- ✅ Giảm tốc độ bay toàn hành trình cho drone bay từ từ, êm mượt:
+  - `mission_state_machine.py`: nối tham số `cruise_speed_mps` (`0.9 m/s`) và thêm `climb_speed_mps` (`0.7 m/s`) vào bộ nội suy điểm đặt mượt (`smooth=True` trong `_publish_pos_setpoint`) cho `ARM_AND_TAKEOFF`, `GRID_SEARCH`, `TRANSIT_TO_PAD` (kèm giữ XY khi cất cánh khỏi mặt đất `z < 0.8 m` và giới hạn leash).
+  - `mission_params.yaml` & `mission_params_real.yaml` & `scripts/launch_gui.sh`: hạ tốc độ tiếp cận thị giác (`max_horiz_vel_mps: 0.32`, `descent_speed_far_mps: 0.28`, `descent_speed_near_mps: 0.10`, `kp_xy: 0.55`, `ki_xy: 0.10`, `kd_xy: 0.24`, `touchdown_timeout_sec: 10.0`).
+  - `scripts/run_sim.sh`: đặt giới hạn PX4 SITL (`MPC_XY_VEL_MAX=1.2`, `MPC_XY_CRUISE=0.9`, `MPC_Z_VEL_MAX_UP=0.8`, `MPC_Z_VEL_MAX_DN=0.5`, `MPC_LAND_SPEED=0.35`, `MPC_ACC_HOR=1.5`, `MPC_ACC_HOR_MAX=2.0`).
+- 📊 Kết quả bay thử SITL (`benchmark_logs/20261216_001706_nested_a2`):
+  - Tốc độ thực tế giảm rõ rệt: `GRID_SEARCH` `vxy_max` `7.46 -> 1.21 m/s` (TB `0.79 m/s`), `ARM_AND_TAKEOFF` `vz_max` `3.19 -> 0.99 m/s`, `TRANSIT_TO_PAD` `vxy_max` `4.19 -> 1.33 m/s`, `VISUAL_APPROACH` `vz_max` `0.82 -> 0.44 m/s`, chạm đất `AUTO.LAND` `0.35 m/s`.
+  - **4/4 bãi đáp `SUCCESS` (`touchdown_gated`, 0 retry, 4/4 KPI < 2 cm)**: `Mean err_xy = 0.0101 m (1.01 cm)`, `Max err_xy = 0.0189 m (1.89 cm)` (Pad 1: `1.89 cm`, Pad 2: `1.34 cm`, Pad 3: `0.58 cm`, Pad 4: `0.25 cm`).
 
 ---
 

@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import math
-import time
 
 import cv2
 import numpy as np
@@ -63,6 +62,7 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
         small_offset_xy: Tuple[float, float],
         enable_clahe: bool = True,
         enable_pyramid: bool = True,
+        marker_size_overrides: Optional[Dict[int, float]] = None,
     ) -> None:
         dict_id = getattr(cv2.aruco, dict_name, cv2.aruco.DICT_4X4_50)
         self._aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)
@@ -73,22 +73,26 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
             else None
         )
 
+        size_overrides = {int(k): float(v) for k, v in (marker_size_overrides or {}).items()}
+
         # Map marker_id -> (pad_id, scale_type, size_m, offset_xy)
         self._marker_map: Dict[int, Tuple[int, str, float, Tuple[float, float]]] = {}
         for idx, mid in enumerate(large_ids):
+            mid_int = int(mid)
             pad_id = idx + 1
-            self._marker_map[int(mid)] = (pad_id, "large", large_size_m, large_offset_xy)
+            size_m = size_overrides.get(mid_int, large_size_m)
+            self._marker_map[mid_int] = (pad_id, "large", size_m, large_offset_xy)
         for idx, mid in enumerate(small_ids):
+            mid_int = int(mid)
             pad_id = idx + 1
-            self._marker_map[int(mid)] = (pad_id, "small", small_size_m, small_offset_xy)
+            size_m = size_overrides.get(mid_int, small_size_m)
+            self._marker_map[mid_int] = (pad_id, "small", size_m, small_offset_xy)
+        for mid_int, size_m in size_overrides.items():
+            if mid_int not in self._marker_map:
+                self._marker_map[mid_int] = (mid_int, "custom", size_m, (0.0, 0.0))
 
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if enable_clahe else None
         self._enable_pyramid = enable_pyramid
-
-        # One-way hysteresis state per pad to prevent large/small marker ping-pong
-        self._small_streak: Dict[int, int] = {}
-        self._small_locked: Dict[int, bool] = {}
-        self._small_last_seen: Dict[int, float] = {}
 
     @staticmethod
     def _build_detector_params():
@@ -186,36 +190,150 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
             )
             by_pad.setdefault(pad_id, []).append(det)
 
-        # One-way hysteresis per pad: lock onto small marker after 3 consecutive frames
-        # below 1.0 m; never jump back to large unless small is lost > 0.6 s or z > 1.5 m.
-        now = time.monotonic()
+        # Smooth altitude-based pose blending for concentric large + small markers:
+        # - z >= 1.50 m: pure large marker (wider baseline at altitude)
+        # - z <= 0.85 m: pure small marker (stays centered inside FOV down to 0.20 m)
+        # - 0.85 m < z < 1.50 m: continuous linear blend (zero step-jump handoff)
+        # If only one scale is visible, always use it immediately (never drop valid frames).
         selected: List[MarkerDetection] = []
-        for pad_id, dets in by_pad.items():
+        for dets in by_pad.values():
             small = next((d for d in dets if d.scale_type == "small"), None)
             large = next((d for d in dets if d.scale_type == "large"), None)
 
-            if small is not None and small.tvec_cam[2] < 1.0:
-                self._small_streak[pad_id] = self._small_streak.get(pad_id, 0) + 1
-                self._small_last_seen[pad_id] = now
-                if self._small_streak[pad_id] >= 3:
-                    self._small_locked[pad_id] = True
-            else:
-                self._small_streak[pad_id] = 0
-                if self._small_locked.get(pad_id, False):
-                    lost_sec = now - self._small_last_seen.get(pad_id, 0.0)
-                    if lost_sec > 0.6 or (large is not None and large.tvec_cam[2] > 1.5):
-                        self._small_locked[pad_id] = False
-
-            if self._small_locked.get(pad_id, False):
-                if small is not None:
-                    selected.append(small)
-                # While locked to small, suppress large during brief <0.6s occlusion
-                continue
-
-            if large is not None:
-                selected.append(large)
+            if large is not None and small is not None:
+                selected.append(self._blend_concentric(large, small))
             elif small is not None:
                 selected.append(small)
+            elif large is not None:
+                selected.append(large)
             else:
                 selected.append(dets[0])
         return selected
+
+    @staticmethod
+    def _blend_concentric(
+        large: MarkerDetection,
+        small: MarkerDetection,
+        z_high: float = 1.50,
+        z_low: float = 0.85,
+    ) -> MarkerDetection:
+        z_ref = 0.5 * (large.tvec_cam[2] + small.tvec_cam[2])
+        if z_ref >= z_high:
+            return large
+        if z_ref <= z_low:
+            return small
+
+        w_small = (z_high - z_ref) / (z_high - z_low)
+        w_large = 1.0 - w_small
+        tvec = (
+            w_large * large.tvec_cam[0] + w_small * small.tvec_cam[0],
+            w_large * large.tvec_cam[1] + w_small * small.tvec_cam[1],
+            w_large * large.tvec_cam[2] + w_small * small.tvec_cam[2],
+        )
+        yaw_cam = math.atan2(
+            w_large * math.sin(large.yaw_cam) + w_small * math.sin(small.yaw_cam),
+            w_large * math.cos(large.yaw_cam) + w_small * math.cos(small.yaw_cam),
+        )
+        primary = small if w_small >= 0.5 else large
+        return MarkerDetection(
+            pad_id=large.pad_id,
+            marker_id=primary.marker_id,
+            scale_type="blend",
+            tvec_cam=tvec,
+            rvec_cam=primary.rvec_cam,
+            yaw_cam=yaw_cam,
+            corners=primary.corners,
+        )
+
+
+@dataclass
+class TargetTrackingStatus:
+    """Tracking snapshot for the selected landing pad ID, including temporary-loss handling."""
+
+    target_pad_id: int
+    state: str  # "IDLE", "TRACKING", "TEMP_LOST", or "LOST"
+    time_since_seen: Optional[float]
+    last_known_pose: Optional[Dict[str, float]]
+    visible_pad_ids: List[int]
+
+    def to_dict(self, stamp_ns: int) -> Dict[str, object]:
+        return {
+            "stamp_ns": stamp_ns,
+            "target_pad_id": self.target_pad_id,
+            "state": self.state,
+            "time_since_seen": self.time_since_seen,
+            "last_known_pose": self.last_known_pose,
+            "visible_pad_ids": self.visible_pad_ids,
+        }
+
+
+class TargetPadTracker:
+    """Tracks a requested pad ID across frames and classifies temporary vs. full loss."""
+
+    def __init__(
+        self,
+        target_pad_id: int = 1,
+        temp_lost_timeout_sec: float = 1.5,
+    ) -> None:
+        self._target_pad_id = int(target_pad_id)
+        self._temp_lost_timeout_sec = max(0.05, float(temp_lost_timeout_sec))
+        self._last_seen_time: Optional[float] = None
+        self._last_known_pose: Optional[Dict[str, float]] = None
+
+    @property
+    def target_pad_id(self) -> int:
+        return self._target_pad_id
+
+    def set_target_pad_id(self, pad_id: int) -> None:
+        pad_id = int(pad_id)
+        if pad_id != self._target_pad_id:
+            self._target_pad_id = pad_id
+            self._last_seen_time = None
+            self._last_known_pose = None
+
+    def update(
+        self,
+        detections_payload: List[Dict[str, object]],
+        now_sec: float,
+    ) -> TargetTrackingStatus:
+        visible_ids = sorted({int(d["pad_id"]) for d in detections_payload})
+        match = next(
+            (d for d in detections_payload if int(d["pad_id"]) == self._target_pad_id),
+            None,
+        )
+
+        if match is not None:
+            self._last_seen_time = now_sec
+            self._last_known_pose = {
+                "x_body": float(match["x_body"]),
+                "y_body": float(match["y_body"]),
+                "z_body": float(match["z_body"]),
+                "yaw_cam": float(match["yaw_cam"]),
+                "marker_id": int(match["marker_id"]),
+            }
+            return TargetTrackingStatus(
+                target_pad_id=self._target_pad_id,
+                state="TRACKING",
+                time_since_seen=0.0,
+                last_known_pose=dict(self._last_known_pose),
+                visible_pad_ids=visible_ids,
+            )
+
+        if self._last_seen_time is None:
+            return TargetTrackingStatus(
+                target_pad_id=self._target_pad_id,
+                state="IDLE",
+                time_since_seen=None,
+                last_known_pose=None,
+                visible_pad_ids=visible_ids,
+            )
+
+        elapsed = max(0.0, now_sec - self._last_seen_time)
+        state = "TEMP_LOST" if elapsed <= self._temp_lost_timeout_sec else "LOST"
+        return TargetTrackingStatus(
+            target_pad_id=self._target_pad_id,
+            state=state,
+            time_since_seen=elapsed,
+            last_known_pose=dict(self._last_known_pose) if self._last_known_pose else None,
+            visible_pad_ids=visible_ids,
+        )

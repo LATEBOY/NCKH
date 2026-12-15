@@ -59,6 +59,8 @@ class MissionStateMachine(Node):
 
         self.declare_parameter("search_altitude_m", 4.0)
         self.declare_parameter("transit_altitude_m", 2.5)
+        self.declare_parameter("cruise_speed_mps", 0.9)
+        self.declare_parameter("climb_speed_mps", 0.7)
         self.declare_parameter("lawnmower_x_min", 0.0)
         self.declare_parameter("lawnmower_x_max", 10.0)
         self.declare_parameter("lawnmower_y_min", 0.0)
@@ -78,9 +80,9 @@ class MissionStateMachine(Node):
         self.declare_parameter("touchdown_timeout_sec", 6.0)
         self.declare_parameter("blind_descent_on_loss", False)
         self.declare_parameter("stable_hold_sec", 0.5)
-        self.declare_parameter("benchmark_csv_path", "/media/lateboy/PHUC/DRONE_NCKH/logs/landing_benchmark.csv")
+        self.declare_parameter("benchmark_csv_path", "logs/landing_benchmark.csv")
         self.declare_parameter("enable_benchmark_log", True)
-        self.declare_parameter("benchmark_log_dir", "/media/lateboy/PHUC/DRONE_NCKH/benchmark_logs")
+        self.declare_parameter("benchmark_log_dir", "benchmark_logs")
         self.declare_parameter("config_tag", "baseline")
         self.declare_parameter("params_file_path", "")
 
@@ -93,6 +95,8 @@ class MissionStateMachine(Node):
 
         self._search_alt = float(self.get_parameter("search_altitude_m").value)
         self._transit_alt = float(self.get_parameter("transit_altitude_m").value)
+        self._cruise_speed = max(0.2, float(self.get_parameter("cruise_speed_mps").value))
+        self._climb_speed = max(0.2, float(self.get_parameter("climb_speed_mps").value))
         self._wp_tol = float(self.get_parameter("waypoint_tolerance_m").value)
         self._kp_xy = float(self.get_parameter("kp_xy").value)
         self._ki_xy = float(self.get_parameter("ki_xy").value)
@@ -148,6 +152,8 @@ class MissionStateMachine(Node):
         self._wait_until_ns: Optional[int] = None
         self._last_vis_z: float = 99.0
         self._last_horiz_err: float = 99.0
+        self._recovering_transit: bool = False
+        self._pos_carrot: Optional[List[float]] = None
 
         self._mission_start_ns: Optional[int] = None
         self._pad_lock_times: Dict[int, float] = {}
@@ -181,6 +187,9 @@ class MissionStateMachine(Node):
         )
         self.create_subscription(
             VehicleStatus, "/fmu/out/vehicle_status", self._status_cb, px4_qos
+        )
+        self.create_subscription(
+            VehicleStatus, "/fmu/out/vehicle_status_v1", self._status_cb, px4_qos
         )
         self.create_subscription(String, "/landmark_map/pads", self._map_cb, 10)
         self.create_subscription(String, "/vision/detections", self._vision_cb, 10)
@@ -226,6 +235,8 @@ class MissionStateMachine(Node):
             "stable_hold_sec": self._stable_hold,
             "search_altitude_m": self._search_alt,
             "transit_altitude_m": self._transit_alt,
+            "cruise_speed_mps": self._cruise_speed,
+            "climb_speed_mps": self._climb_speed,
             "landing_mode": self._landing_mode,
             "pad_transition_mode": self._transition_mode,
             "single_pad_mode": self._single_pad_mode,
@@ -308,10 +319,59 @@ class MissionStateMachine(Node):
         msg.body_rate = False
         self._offboard_pub.publish(msg)
 
-    def _publish_pos_setpoint(self, x: float, y: float, z_ned: float, yaw: float = 0.0) -> None:
+    def _publish_pos_setpoint(
+        self, x: float, y: float, z_ned: float, yaw: float = 0.0, smooth: bool = False
+    ) -> None:
+        px, py, pz = float(x), float(y), float(z_ned)
+        if smooth and self._local_pos is not None:
+            lx = float(self._local_pos.x)
+            ly = float(self._local_pos.y)
+            lz = float(self._local_pos.z)
+            if self._pos_carrot is None:
+                self._pos_carrot = [lx, ly, lz]
+            cx, cy, cz = self._pos_carrot
+
+            # Step vertical carrot at <= climb_speed_mps
+            dz = pz - cz
+            max_dz = self._climb_speed * self._dt
+            if abs(dz) <= max_dz:
+                cz = pz
+            else:
+                cz += math.copysign(max_dz, dz)
+
+            # Climb cleanly off ground before moving horizontally
+            if -lz < 0.8 and pz < -1.0:
+                cx, cy = lx, ly
+            else:
+                dx, dy = px - cx, py - cy
+                dist_xy = math.hypot(dx, dy)
+                max_dxy = self._cruise_speed * self._dt
+                if dist_xy <= max_dxy:
+                    cx, cy = px, py
+                elif dist_xy > 1e-6:
+                    scale = max_dxy / dist_xy
+                    cx += dx * scale
+                    cy += dy * scale
+
+            # Leash carrot to actual drone position so it never runs ahead while arming/lagging
+            leash_xy = max(0.8, 1.25 * self._cruise_speed)
+            lag_x, lag_y = cx - lx, cy - ly
+            lag_xy = math.hypot(lag_x, lag_y)
+            if lag_xy > leash_xy:
+                cx = lx + lag_x * (leash_xy / lag_xy)
+                cy = ly + lag_y * (leash_xy / lag_xy)
+            leash_z = max(0.6, 1.25 * self._climb_speed)
+            if abs(cz - lz) > leash_z:
+                cz = lz + math.copysign(leash_z, cz - lz)
+
+            self._pos_carrot = [cx, cy, cz]
+            px, py, pz = cx, cy, cz
+        else:
+            self._pos_carrot = None
+
         msg = TrajectorySetpoint()
         msg.timestamp = self._now_us()
-        msg.position = [float(x), float(y), float(z_ned)]
+        msg.position = [px, py, pz]
         msg.velocity = [math.nan, math.nan, math.nan]
         msg.yaw = float(yaw)
         self._setpoint_pub.publish(msg)
@@ -345,7 +405,9 @@ class MissionStateMachine(Node):
 
         use_vel = self._state == MissionState.VISUAL_APPROACH
         self._publish_offboard_mode(velocity_mode=use_vel)
-        if not use_vel:
+        if use_vel:
+            self._pos_carrot = None
+        else:
             self._last_cmd_vel = (0.0, 0.0, 0.0)
 
         self._step_state_machine()
@@ -423,7 +485,7 @@ class MissionStateMachine(Node):
                     self.get_logger().info("State -> ARM_AND_TAKEOFF")
 
         elif self._state == MissionState.ARM_AND_TAKEOFF:
-            self._publish_pos_setpoint(0.0, 0.0, -self._search_alt)
+            self._publish_pos_setpoint(0.0, 0.0, -self._search_alt, smooth=True)
             if abs(self._local_pos.z + self._search_alt) < 0.35:
                 self._state = MissionState.GRID_SEARCH
                 self.get_logger().info("State -> GRID_SEARCH (Lawnmower)")
@@ -438,13 +500,16 @@ class MissionStateMachine(Node):
                 return
 
             wx, wy = self._waypoints[self._wp_idx]
-            self._publish_pos_setpoint(wx, wy, -self._search_alt)
+            self._publish_pos_setpoint(wx, wy, -self._search_alt, smooth=True)
             if math.hypot(self._local_pos.x - wx, self._local_pos.y - wy) < self._wp_tol:
                 self._wp_idx += 1
 
         elif self._state == MissionState.TRANSIT_TO_PAD:
             pad_id = self._current_pad()
-            if pad_id in self._visible_pads:
+            if self._recovering_transit:
+                if -float(self._local_pos.z) >= min(self._transit_alt - 0.5, 1.8):
+                    self._recovering_transit = False
+            if not self._recovering_transit and pad_id in self._visible_pads:
                 det = self._visible_pads[pad_id]
                 vis_err = math.hypot(float(det["x_body"]), float(det["y_body"]))
                 speed_xy = math.hypot(float(self._local_pos.vx), float(self._local_pos.vy))
@@ -469,7 +534,7 @@ class MissionStateMachine(Node):
                 )
                 tx = float(self._local_pos.x) + dx_n
                 ty = float(self._local_pos.y) + dy_e
-                self._publish_pos_setpoint(tx, ty, -self._transit_alt, yaw)
+                self._publish_pos_setpoint(tx, ty, -self._transit_alt, yaw, smooth=True)
                 return
 
             pad_info = self._pad_map.get(pad_id)
@@ -484,7 +549,7 @@ class MissionStateMachine(Node):
                 return
 
             tx, ty = float(pad_info["ned_x"]), float(pad_info["ned_y"])
-            self._publish_pos_setpoint(tx, ty, -self._transit_alt)
+            self._publish_pos_setpoint(tx, ty, -self._transit_alt, smooth=True)
 
         elif self._state == MissionState.VISUAL_APPROACH:
             self._handle_visual_approach()
@@ -515,6 +580,7 @@ class MissionStateMachine(Node):
         self._last_err_xy = (0.0, 0.0)
         self._marker_loss_count = 0
         self._was_marker_lost = False
+        self._recovering_transit = False
         if self._pad_idx >= len(self._pad_queue):
             self._state = MissionState.MISSION_COMPLETE
             self.get_logger().info("State -> MISSION_COMPLETE (All pads visited)")
@@ -628,6 +694,7 @@ class MissionStateMachine(Node):
                     )
                     self._advance_pad()
                     return
+                self._recovering_transit = True
                 self._state = MissionState.TRANSIT_TO_PAD
                 self.get_logger().warn(f"Lost Pad {pad_id} >1.5s ({retries}/3) -> TRANSIT_TO_PAD")
                 return
@@ -703,24 +770,27 @@ class MissionStateMachine(Node):
             min(self._max_vel, self._kp_xy * err_e + self._ki_xy * self._int_err_xy[1] + self._kd_xy * d_e),
         )
 
-        # 2-phase descent & Touchdown Gating:
-        # - z > 0.6m: fast approach & descent
-        # - z <= 0.6m: slow fine-tuning descent (0.10 - 0.15 m/s)
-        # - z <= touchdown_altitude_m: hover to center until err_xy <= align_tolerance_final_m (with timeout)
+        # Smooth continuous descent scaling (eliminates stop-and-go braking during landing):
+        # - Base descent rate ramps smoothly from vz_near (touchdown_alt) to vz_far (2.0 m)
+        # - Alignment error tapers vz softly instead of hard-clamping to 0 on small jitter
         if z_vis <= self._touchdown_alt:
             vz = 0.0
             if self._touchdown_hover_since_ns is None:
                 self._touchdown_hover_since_ns = now_ns
-        elif z_vis > 1.5:
-            self._touchdown_hover_since_ns = None
-            vz = self._vz_far if horiz_err <= self._tol_far else 0.0
-        elif z_vis > 0.6:
-            self._touchdown_hover_since_ns = None
-            vz = min(self._vz_far, 0.25) if horiz_err <= max(self._tol_far * 0.6, 0.18) else 0.0
         else:
             self._touchdown_hover_since_ns = None
-            tol = max(self._tol_final * 2.5, 0.10)
-            vz = min(self._vz_near, 0.15) if horiz_err <= tol else 0.0
+            z_span = max(0.3, 2.0 - self._touchdown_alt)
+            alt_ratio = max(0.0, min(1.0, (z_vis - self._touchdown_alt) / z_span))
+            vz_base = self._vz_near + alt_ratio * (self._vz_far - self._vz_near)
+
+            align_tol = max(self._tol_final * 3.0, min(self._tol_far, 0.22 * z_vis))
+            if horiz_err <= 0.6 * align_tol:
+                align_scale = 1.0
+            elif horiz_err >= 1.6 * align_tol:
+                align_scale = 0.0
+            else:
+                align_scale = (1.6 * align_tol - horiz_err) / align_tol
+            vz = vz_base * align_scale
 
         self._publish_vel_setpoint(vx, vy, vz, yaw)
 

@@ -1,19 +1,25 @@
 """Vision node: detects multi-scale RArUco pads and estimates 6-DoF + altitude Z."""
 
 import json
+import math
 import os
 from typing import Optional
 
 import cv2
 from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from std_msgs.msg import Int32, String
 
-from drone_precision_landing.aruco_detector import BaseMarkerDetector, OpenCVRArUcoDetector
+from drone_precision_landing.aruco_detector import (
+    BaseMarkerDetector,
+    OpenCVRArUcoDetector,
+    TargetPadTracker,
+)
 
 
 class VisionNode(Node):
@@ -24,7 +30,7 @@ class VisionNode(Node):
 
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
-        self.declare_parameter("aruco_dictionary", "DICT_4X4_50")
+        self.declare_parameter("aruco_dictionary", "DICT_6X6_50")
         self.declare_parameter("detector_backend", "opencv_raruco")
         self.declare_parameter("enable_clahe", True)
         self.declare_parameter("enable_pyramid", True)
@@ -33,11 +39,11 @@ class VisionNode(Node):
 
         self.declare_parameter("large_marker_ids", [1, 2, 3, 4])
         self.declare_parameter("small_marker_ids", [11, 12, 13, 14])
-        self.declare_parameter("large_marker_size_m", 0.546875)
-        self.declare_parameter("small_marker_size_m", 0.15625)
-        self.declare_parameter("large_marker_offset_x_m", -0.1582)
+        self.declare_parameter("large_marker_size_m", 0.75)
+        self.declare_parameter("small_marker_size_m", 0.125)
+        self.declare_parameter("large_marker_offset_x_m", 0.0)
         self.declare_parameter("large_marker_offset_y_m", 0.0)
-        self.declare_parameter("small_marker_offset_x_m", 0.3105)
+        self.declare_parameter("small_marker_offset_x_m", 0.0)
         self.declare_parameter("small_marker_offset_y_m", 0.0)
 
         self.declare_parameter("fallback_fx", 320.0)
@@ -50,6 +56,12 @@ class VisionNode(Node):
         self.declare_parameter("ema_altitude_threshold_m", 0.6)
         self.declare_parameter("ema_alpha_low_alt", 0.45)
         self.declare_parameter("use_kalman_z", False)
+        self.declare_parameter("marker_size_overrides_json", "{}")
+        self.declare_parameter("default_target_pad_id", 1)
+        self.declare_parameter("temp_lost_timeout_sec", 1.5)
+        self.declare_parameter("target_pad_id_topic", "/vision/target_pad_id")
+        self.declare_parameter("target_status_topic", "/vision/target_status")
+        self.declare_parameter("target_pose_topic", "/vision/target_pose")
 
         self._cam_offset_x = float(self.get_parameter("camera_offset_x_m").value)
         self._cam_offset_y = float(self.get_parameter("camera_offset_y_m").value)
@@ -71,6 +83,16 @@ class VisionNode(Node):
         self._dist_coeffs = np.zeros((5, 1), dtype=np.float64)
         self._has_camera_info = False
 
+        raw_overrides = str(self.get_parameter("marker_size_overrides_json").value).strip()
+        marker_size_overrides = {}
+        if raw_overrides:
+            try:
+                parsed = json.loads(raw_overrides)
+                if isinstance(parsed, dict):
+                    marker_size_overrides = {int(k): float(v) for k, v in parsed.items()}
+            except (ValueError, TypeError) as exc:
+                self.get_logger().warning(f"Invalid marker_size_overrides_json: {exc}")
+
         self._detector: BaseMarkerDetector = OpenCVRArUcoDetector(
             dict_name=str(self.get_parameter("aruco_dictionary").value),
             large_ids=list(self.get_parameter("large_marker_ids").value),
@@ -87,6 +109,11 @@ class VisionNode(Node):
             ),
             enable_clahe=bool(self.get_parameter("enable_clahe").value),
             enable_pyramid=bool(self.get_parameter("enable_pyramid").value),
+            marker_size_overrides=marker_size_overrides,
+        )
+        self._target_tracker = TargetPadTracker(
+            target_pad_id=int(self.get_parameter("default_target_pad_id").value),
+            temp_lost_timeout_sec=float(self.get_parameter("temp_lost_timeout_sec").value),
         )
 
         sensor_qos = QoSProfile(
@@ -106,8 +133,20 @@ class VisionNode(Node):
             self._image_cb,
             sensor_qos,
         )
+        self.create_subscription(
+            Int32,
+            str(self.get_parameter("target_pad_id_topic").value),
+            self._target_pad_cb,
+            10,
+        )
 
         self._det_pub = self.create_publisher(String, "/vision/detections", 10)
+        self._target_status_pub = self.create_publisher(
+            String, str(self.get_parameter("target_status_topic").value), 10
+        )
+        self._target_pose_pub = self.create_publisher(
+            PoseStamped, str(self.get_parameter("target_pose_topic").value), 10
+        )
         self._publish_debug = bool(self.get_parameter("publish_debug_image").value)
         self._show_window = bool(self.get_parameter("show_debug_window").value) and bool(
             os.environ.get("DISPLAY")
@@ -120,6 +159,10 @@ class VisionNode(Node):
         self._filtered_pose: dict = {}
         self._last_scale: dict = {}
         self.get_logger().info("vision_node initialized.")
+
+    def _target_pad_cb(self, msg: Int32) -> None:
+        self._target_tracker.set_target_pad_id(int(msg.data))
+        self.get_logger().info(f"Switched target_pad_id -> {int(msg.data)}")
 
     def _camera_info_cb(self, msg: CameraInfo) -> None:
         if not self._has_camera_info and len(msg.k) == 9:
@@ -144,13 +187,18 @@ class VisionNode(Node):
             yb = x_cam + self._cam_offset_y
             zb = z_cam + self._cam_offset_z
 
-            # Low-altitude EMA + slew-rate limiter + smooth large/small marker handoff
+            # Low-altitude EMA + slew-rate limiter (gentle damping on direct large<->small jumps)
             if det.pad_id in self._filtered_pose and zb < self._ema_alt_thresh:
                 px, py, pz = self._filtered_pose[det.pad_id]
-                scale_changed = self._last_scale.get(det.pad_id) != det.scale_type
-                alpha = min(self._ema_alpha, 0.35) if scale_changed else self._ema_alpha
-                max_dxy = 0.04 if scale_changed else 0.08
-                max_dz = 0.05 if scale_changed else 0.08
+                prev_scale = self._last_scale.get(det.pad_id)
+                hard_jump = (
+                    prev_scale in ("large", "small")
+                    and det.scale_type in ("large", "small")
+                    and prev_scale != det.scale_type
+                )
+                alpha = min(self._ema_alpha, 0.35) if hard_jump else self._ema_alpha
+                max_dxy = 0.04 if hard_jump else 0.08
+                max_dz = 0.05 if hard_jump else 0.08
 
                 dx = max(-max_dxy, min(max_dxy, xb - px))
                 dy = max(-max_dxy, min(max_dxy, yb - py))
@@ -189,16 +237,61 @@ class VisionNode(Node):
                     bgr, label, tuple(pts[0][0]), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2
                 )
 
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        now_s = (
+            stamp_ns * 1e-9
+            if stamp_ns > 0
+            else self.get_clock().now().nanoseconds * 1e-9
+        )
+
         out = String()
         out.data = json.dumps(
             {
-                "stamp_ns": msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec,
+                "stamp_ns": stamp_ns,
                 "detections": payload,
             }
         )
         self._det_pub.publish(out)
 
+        status = self._target_tracker.update(payload, now_s)
+        status_msg = String()
+        status_msg.data = json.dumps(status.to_dict(stamp_ns))
+        self._target_status_pub.publish(status_msg)
+
+        if status.state == "TRACKING" and status.last_known_pose is not None:
+            pose_msg = PoseStamped()
+            pose_msg.header = msg.header
+            pose_msg.header.frame_id = "base_link_frd"
+            pose_msg.pose.position.x = status.last_known_pose["x_body"]
+            pose_msg.pose.position.y = status.last_known_pose["y_body"]
+            pose_msg.pose.position.z = status.last_known_pose["z_body"]
+            half_yaw = 0.5 * status.last_known_pose["yaw_cam"]
+            pose_msg.pose.orientation.z = math.sin(half_yaw)
+            pose_msg.pose.orientation.w = math.cos(half_yaw)
+            self._target_pose_pub.publish(pose_msg)
+
         if self._debug_pub is not None:
+            hud_color = (
+                (0, 255, 0)
+                if status.state == "TRACKING"
+                else (0, 200, 255)
+                if status.state == "TEMP_LOST"
+                else (0, 0, 255)
+            )
+            lost_txt = (
+                f" ({status.time_since_seen:.2f}s)"
+                if status.time_since_seen is not None and status.state != "TRACKING"
+                else ""
+            )
+            cv2.putText(
+                bgr,
+                f"Target P{status.target_pad_id}: {status.state}{lost_txt} | Visible: {status.visible_pad_ids}",
+                (10, 24),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                hud_color,
+                2,
+            )
             dbg_msg = self._bridge.cv2_to_imgmsg(bgr, encoding="bgr8")
             dbg_msg.header = msg.header
             self._debug_pub.publish(dbg_msg)

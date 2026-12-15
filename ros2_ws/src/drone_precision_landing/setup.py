@@ -26,6 +26,7 @@ setup(
             "vision_node = drone_precision_landing.vision_node:main",
             "landmark_map_node = drone_precision_landing.landmark_map_node:main",
             "mission_state_machine = drone_precision_landing.mission_state_machine:main",
+            "synthetic_camera_node = drone_precision_landing.synthetic_camera_node:main",
         ],
     },
 )

@@ -12,10 +12,10 @@ OUTPUT=$(zenity --forms \
   --ok-label="Bắt đầu mô phỏng" \
   --cancel-label="Hủy" \
   --add-combo="Trường hợp mô phỏng" --combo-values="Bình thường (4 bãi rõ)|Che một phần Pad 2 (lá/tờ báo)|Che hoàn toàn Pad 2" \
-  --add-entry="Nhãn benchmark (config_tag) [tuned_a2]" \
-  --add-entry="kp_xy [0.65]" \
-  --add-entry="kd_xy [0.28]" \
-  --add-entry="max_horiz_vel_mps [0.50]" \
+  --add-entry="Nhãn benchmark (config_tag) [nested_a2]" \
+  --add-entry="kp_xy [0.55]" \
+  --add-entry="kd_xy [0.24]" \
+  --add-entry="max_horiz_vel_mps [0.32]" \
   --add-entry="align_tolerance_final_m [0.04]" \
   --add-combo="Chế độ hạ cánh" --combo-values="auto_land|force_disarm" \
   --add-combo="Cửa sổ camera (debug)" --combo-values="true|false" \
@@ -23,10 +23,10 @@ OUTPUT=$(zenity --forms \
 
 IFS='|' read -r SCENARIO TAG KP KD MAX_VEL ALIGN_TOL LAND_MODE DEBUG_WIN <<< "$OUTPUT"
 
-TAG="${TAG:-tuned_a2}"
-KP="${KP:-0.65}"
-KD="${KD:-0.28}"
-MAX_VEL="${MAX_VEL:-0.50}"
+TAG="${TAG:-nested_a2}"
+KP="${KP:-0.55}"
+KD="${KD:-0.24}"
+MAX_VEL="${MAX_VEL:-0.32}"
 ALIGN_TOL="${ALIGN_TOL:-0.04}"
 SCENARIO="${SCENARIO:-Bình thường (4 bãi rõ)}"
 LAND_MODE="${LAND_MODE:-auto_land}"
