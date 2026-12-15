@@ -122,7 +122,18 @@ d:\DRONE_NCKH\
     - Cách dùng: `python3 scripts/generate_benchmark_report.py --latest` (hoặc `--runs benchmark_logs/<run1> benchmark_logs/<run2>`)
   - Bay thử SITL thu thập log thật (`benchmark_logs/20261208_020012_baseline`): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 0.0367 m`, `Max err_xy = 0.0526 m` (Pad 1: `0.0255 m`, Pad 2: `0.0526 m`, Pad 3: `0.0404 m`, Pad 4: `0.0285 m`) — đạt 3/4 bãi `< 0.05 m`, Pad 2 còn lệch nhẹ `5.26 cm` (kèm 10 lần mất dấu marker); đã xuất đầy đủ Word + PDF + 4 biểu đồ PNG.
 
-### Phiên 6 — 15/12/2026
+### Phiên 6 — 09/12/2026
+- ✅ Tinh chỉnh hoàn thiện bộ điều khiển Giai đoạn A2 (`config_tag: "tuned_a2"` trong `mission_params.yaml`):
+  - Cập nhật PID & pha cuối: `kp_xy: 0.65`, `ki_xy: 0.12`, `kd_xy: 0.28`, `align_tolerance_final_m: 0.04`, `touchdown_altitude_m: 0.58`, `touchdown_timeout_sec: 8.0`, `stable_hold_sec: 0.5`.
+- 📊 Kết quả Benchmark tổng hợp 3 lượt chạy liên tiếp (`benchmark_logs/compare_20261209_025825/` — tổng **12/12 lượt hạ cánh thành công**, 100%):
+  - **Pad 1:** Mean `0.0341 m` (Max `0.0373 m`) — **ĐẠT (< 0.05 m)**
+  - **Pad 2:** Mean `0.0302 m` (Max `0.0325 m`) — **ĐẠT (< 0.05 m)**
+  - **Pad 3:** Mean `0.0399 m` (Max `0.0485 m`) — **ĐẠT (< 0.05 m)**
+  - **Pad 4:** Mean `0.0393 m` (Max `0.0447 m`) — **ĐẠT (< 0.05 m)**
+  - **Tổng thể (OVERALL):** `Mean err_xy = 0.0359 m`, `Std = 0.0066 m`, `Min = 0.0263 m`, `Max = 0.0485 m` — **100% đạt KPI `< 5 cm`**; đã xuất đầy đủ bảng tổng hợp, biểu đồ và báo cáo `.docx`/`.pdf`.
+- ⚠️ Ghi nhận điểm còn cần tối ưu: vẫn còn xuất hiện `marker_loss_count` (1–5 lần/bãi đáp) trong quá trình hạ cánh.
+
+### Phiên 7 — 15/12/2026
 - ✅ Thiết lập và chạy thử thành công mô phỏng hoàn chỉnh trên máy Ubuntu 24.04.4 LTS (`trietphan`, workspace `/media/trietphan/Data/Du_An_NCKH/NCKH`) với **ROS 2 Jazzy + Gazebo Harmonic 8.16.0 + PX4 v1.16.0 SITL**:
   - Cài thêm `ros-jazzy-ros-gz-image`, build & cài `Micro-XRCE-DDS-Agent v2.4.3` (`/usr/local/bin/MicroXRCEAgent`), clone `px4_msgs` nhánh `release/1.16` (khớp PX4 v1.16.0) và build thành công `ros2_ws`.
   - Gỡ các gói `gz-jetty` xung đột trực tiếp với `gz-harmonic` (gây lỗi `gz-rendering-ogre2` v10 đè v8 và trùng protobuf descriptor).
@@ -145,7 +156,7 @@ d:\DRONE_NCKH\
     - `Mean err_xy = 0.0295 m (2.95 cm)`, `Max err_xy = 0.0316 m (3.16 cm)`, độ cao handoff `z = 0.35–0.37 m`
     - Pad 1: `2.65 cm` (`loss=0`), Pad 2: `3.11 cm` (`loss=1`), Pad 3: `3.16 cm` (`loss=1`), Pad 4: `2.88 cm` (`loss=5`)
 
-### Phiên 7 — 16/12/2026
+### Phiên 8 — 16/12/2026
 - ✅ Giảm tốc độ bay toàn hành trình cho drone bay từ từ, êm mượt:
   - `mission_state_machine.py`: nối tham số `cruise_speed_mps` (`0.9 m/s`) và thêm `climb_speed_mps` (`0.7 m/s`) vào bộ nội suy điểm đặt mượt (`smooth=True` trong `_publish_pos_setpoint`) cho `ARM_AND_TAKEOFF`, `GRID_SEARCH`, `TRANSIT_TO_PAD` (kèm giữ XY khi cất cánh khỏi mặt đất `z < 0.8 m` và giới hạn leash).
   - `mission_params.yaml` & `mission_params_real.yaml` & `scripts/launch_gui.sh`: hạ tốc độ tiếp cận thị giác (`max_horiz_vel_mps: 0.32`, `descent_speed_far_mps: 0.28`, `descent_speed_near_mps: 0.10`, `kp_xy: 0.55`, `ki_xy: 0.10`, `kd_xy: 0.24`, `touchdown_timeout_sec: 10.0`).
@@ -167,10 +178,35 @@ d:\DRONE_NCKH\
 
 ### 🎯 Giai đoạn A2: Tối ưu độ chính xác hạ cánh (< 5 cm)
 - **Tiêu chí đạt (KPI):** Sai số tâm ngang (XY) khi chạm/chuyển giao cuối **< 0.05 m (5 cm)** ổn định trên cả **4/4 bãi đáp** (ID 1–4), giữ tỷ lệ hoàn thành `MISSION_COMPLETE` 100%.
-- [ ] Tinh chỉnh bộ điều khiển (`kp_xy`, `kd_xy`, vận tốc tiếp cận tối đa) và tốc độ hạ độ cao ở pha cuối trong `mission_params.yaml`
-- [ ] Rà soát ngưỡng độ cao chuyển giao (`touchdown_altitude_m`), `align_tolerance_final_m` và cơ chế `auto_land` / `force_disarm`
-- [ ] Giảm nhiễu / độ trễ ước lượng `solvePnP` ở độ cao thấp (`vision_node` / `aruco_detector`) nếu cần
-- [ ] Chạy kiểm thử lặp lại nhiều lượt và ghi nhận bảng thống kê sai số 4 bãi đáp
+- [x] Tinh chỉnh bộ điều khiển (`kp_xy`, `kd_xy`, vận tốc tiếp cận tối đa) và tốc độ hạ độ cao ở pha cuối trong `mission_params.yaml`
+- [x] Rà soát ngưỡng độ cao chuyển giao (`touchdown_altitude_m`), `align_tolerance_final_m` và cơ chế `auto_land` / `force_disarm`
+- [x] Giảm nhiễu / độ trễ ước lượng `solvePnP` ở độ cao thấp (`vision_node` / `aruco_detector`) nếu cần
+- [x] Chạy kiểm thử lặp lại nhiều lượt và ghi nhận bảng thống kê sai số 4 bãi đáp (`compare_20261209_025825`: 12/12 lượt, Mean `3.59 cm`, Max `4.85 cm`; `20261216_001706_nested_a2`: Mean `1.01 cm`, Max `1.89 cm`)
+
+### 🚀 Giai đoạn A3 & Phần cứng thật
+- [ ] Giảm số lần mất dấu marker (`marker_loss_count`) và kiểm thử kịch bản gió / nhiễu trên SITL
+- [ ] Lắp ráp & bring-up phần cứng thật theo `REAL_HARDWARE_BRINGUP.md`
+
+---
+
+## 🔧 Danh sách linh kiện phần cứng (BOM)
+
+| STT | Hạng mục | Linh kiện / Model |
+|---:|---|---|
+| 1 | Khung drone | F450 |
+| 2 | Động cơ | X3115 900KV |
+| 3 | ESC | DAKEFPV 3-8S 70A 4-in-1 brushless ESC |
+| 4 | Pin | Ovonic 4S1P 5200mAh 14.8V 90C (XT60) |
+| 5 | Cánh quạt | 1045 |
+| 6 | Bộ điều khiển bay | Pixhawk 6C |
+| 7 | Module nguồn | PM07 |
+| 8 | GPS / GNSS | GPS M10 |
+| 9 | Máy tính nhúng | Raspberry Pi 5 (8GB) |
+| 10 | Camera | Raspberry Pi Camera Module V2 |
+| 11 | Telemetry | Holybro SiK Telemetry Radio V3 433MHz |
+| 12 | Tay điều khiển | RadioMaster Pocket ELRS 2.4GHz |
+| 13 | Vi điều khiển | Arduino Nano |
+| 14 | Phụ kiện | Dây ràng pin |
 
 ---
 
