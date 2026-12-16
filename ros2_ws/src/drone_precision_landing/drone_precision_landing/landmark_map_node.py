@@ -19,14 +19,14 @@ def _px4_topic(base: str, msg_type) -> str:
 
 
 class LandmarkMapNode(Node):
-    """Stores smoothed Local NED (X_i, Y_i) coordinates and GPS reference for pads 1-4."""
+    """Stores smoothed Local NED (X_i, Y_i) coordinates and GPS reference for all target pads."""
 
     def __init__(self) -> None:
         super().__init__("landmark_map_node")
 
         self.declare_parameter("moving_average_window", 10)
         self.declare_parameter("min_observations_to_lock", 3)
-        self.declare_parameter("target_pad_ids", [1, 2, 3, 4])
+        self.declare_parameter("target_pad_ids", [1, 2, 3, 4, 5, 6, 7, 8])
 
         self._window = int(self.get_parameter("moving_average_window").value)
         self._min_obs = int(self.get_parameter("min_observations_to_lock").value)

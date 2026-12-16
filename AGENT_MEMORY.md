@@ -165,15 +165,29 @@ d:\DRONE_NCKH\
   - Tốc độ thực tế giảm rõ rệt: `GRID_SEARCH` `vxy_max` `7.46 -> 1.21 m/s` (TB `0.79 m/s`), `ARM_AND_TAKEOFF` `vz_max` `3.19 -> 0.99 m/s`, `TRANSIT_TO_PAD` `vxy_max` `4.19 -> 1.33 m/s`, `VISUAL_APPROACH` `vz_max` `0.82 -> 0.44 m/s`, chạm đất `AUTO.LAND` `0.35 m/s`.
   - **4/4 bãi đáp `SUCCESS` (`touchdown_gated`, 0 retry, 4/4 KPI < 2 cm)**: `Mean err_xy = 0.0101 m (1.01 cm)`, `Max err_xy = 0.0189 m (1.89 cm)` (Pad 1: `1.89 cm`, Pad 2: `1.34 cm`, Pad 3: `0.58 cm`, Pad 4: `0.25 cm`).
 
-### Phiên 9 — 17/12/2026
-- ✅ Triển khai và kiểm thử hoàn chỉnh Giai đoạn A3 trên SITL (giảm `marker_loss_count`, kịch bản gió/nhiễu, thêm vật cản tĩnh & tránh vật cản):
-  - **Thị giác (`aruco_detector.py`, `vision_node.py`, `test_aruco_tracking.py`):** Tinh chỉnh tham số OpenCV 4.6, chuyển sang pipeline tiền xử lý fallback theo tầng nhanh (Gaussian denoise → chuẩn hóa ánh sáng nền → CLAHE + unsharp → 2× pyramid → inpaint che khuất), kiểm tra hợp lệ `solvePnP` + fallback `SOLVEPNP_ITERATIVE`, và reset EMA tầm thấp sau dropout `> 0.5 s`.
-  - **Gazebo & SITL (`landing_arena.sdf`, `x500_mono_cam_down/model.sdf`, `scripts/run_sim.sh`):** Thêm 3 vật cản tĩnh (`obstacle_center_tower`, `obstacle_south_pillar`, `obstacle_east_box`), bật `gz-sim-wind-effects-system` + camera Gaussian noise, bổ sung tùy chọn `--scenario <clean|windy|noisy|stress>`, `--wind`, `--wind-gust`, `--camera-noise`, `--headless`.
-  - **Điều khiển & Tránh vật cản (`mission_state_machine.py`, `landmark_map_node.py`, `mission_params*.yaml`, `test_obstacle_avoidance.py`):** Thêm định tuyến tránh vật cản tĩnh 2D tiếp tuyến (kèm fallback nâng độ cao) cho `GRID_SEARCH`/`TRANSIT_TO_PAD`, lớp bảo vệ vận tốc trong `VISUAL_APPROACH`, cửa sổ grace/coast mất dấu ngắn (`marker_loss_grace_sec: 0.30 s`), và tương thích tự động topic uORB versioned PX4 v1.18 (`_v1`, `_v4`) giữ nguyên tương thích v1.15/v1.16.
-- 📊 Kết quả kiểm thử live SITL (PX4 v1.18 + Gazebo Harmonic + ROS 2 Jazzy) & Unit Test:
-  - `pytest`: **18/18 PASS** (`1.00 s`); `colcon build --packages-select drone_precision_landing`: **PASS** (`1.25 s`).
-  - **Kịch bản `clean`** (3 vật cản tĩnh): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 1.61 cm`, `Max err_xy = 2.44 cm`, **`marker_loss_count = 0`** cả 4 bãi, **0 va chạm** (min clearance `0.912 m` / 7,559 mẫu).
-  - **Kịch bản `stress`** (3 vật cản tĩnh + gió `3.5/2.0 m/s` + gust `1.0` + camera noise `0.035`): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 1.98 cm`, `Max err_xy = 3.49 cm`, **`marker_loss_count = 0`** cả 4 bãi, **0 va chạm** (min clearance `0.828 m` / 6,958 mẫu).
+### Phiên 9 — 16/12/2026
+- ✅ Tái cấu trúc mã nguồn theo từng module độc lập trong `ros2_ws/src/drone_precision_landing/drone_precision_landing/`:
+  - `pid_controller.py`: PID 2D (`PrecisionLandingPID`) + `SmoothCarrotPlanner`.
+  - `ekf_estimator.py`: Bộ lọc EKF 6 trạng thái (`TargetPoseEKF`) làm mượt tọa độ `solvePnP` trong `vision_node.py`.
+  - `obstacle_avoidance.py`: Tránh vật cản dựa trên bản đồ (`ObstacleAvoidancePlanner`) dùng **A\* 8 hướng + làm mượt line-of-sight + khiên đẩy APF**.
+  - `arena_spawner.py` & `scripts/spawn_arena.py`: Tự động sinh 8 bãi đáp ArUco lồng đồng tâm (`raruco_pad_1..8`, ID lớn `1–8`, ID nhỏ `11–18`) + 6 cột vật cản ngẫu nhiên mỗi lượt chạy trong sân `14m × 14m`, xuất `gazebo/worlds/landing_arena.sdf` và `config/arena_layout.json` (ENU + PX4 NED).
+- ✅ Kiểm thử: `10/10` unit tests PASS (`test_aruco_tracking.py` + `test_modular_components.py`).
+- 📊 Kết quả bay thử SITL (`benchmark_logs/20261216_223201_modular_8pad`, Seed `656715`, 8 bãi ngẫu nhiên + 6 vật cản):
+  - **8/8 bãi đáp `SUCCESS` (`MISSION_COMPLETE`, `touchdown_gated`, 0 va chạm, 8/8 KPI < 5 cm)**:
+  - `Mean err_xy = 0.0194 m (1.94 cm)`, `Max err_xy = 0.0340 m (3.40 cm)` (Pad 1: `1.79 cm`, Pad 2: `0.99 cm`, Pad 3: `3.40 cm`, Pad 4: `1.13 cm`, Pad 5: `2.57 cm`, Pad 6: `1.32 cm`, Pad 7: `3.24 cm`, Pad 8: `1.07 cm`).
+- ✅ Nâng cấp nhiệm vụ Giao hàng tự động & An toàn:
+  - `delivery_manager.py`: Quản lý đơn hàng (`/delivery/orders`, `/delivery/status`), tối ưu lộ trình **A\* + Nearest-Neighbor + 2-opt**, hỗ trợ `multi_stop` và `hub_and_spoke`, tự quay về **Home `(0, 0)` (`RETURN_HOME`)**.
+  - `safety_monitor.py`: Giám sát pin PX4 (`/fmu/out/battery_status`) tính ngân sách năng lượng từng chặng + RTL an toàn, kiểm tra khoảng cách vật cản / góc nghiêng / tốc độ trôi ngang trước khi chạm đất.
+  - `12/12` unit tests PASS; bay thử SITL (`benchmark_logs/20261216_224834_delivery_8pad`): lộ trình tối ưu `[3, 8, 6, 4, 5, 2, 1, 7]` (`35.3 m`), **8/8 `SUCCESS` + `Returned Home safely`**, `Mean err_xy = 2.01 cm`, `Max err_xy = 2.61 cm`.
+
+### Phiên 10 — 17/12/2026
+- ✅ Triển khai Giai đoạn A3 (chống mất dấu marker, kịch bản gió/nhiễu SITL, tương thích PX4 v1.18) và hợp nhất hoàn chỉnh với kiến trúc module 8 bãi đáp giao hàng từ `origin/main`:
+  - **Thị giác (`aruco_detector.py`, `vision_node.py`, `test_aruco_tracking.py`):** Tinh chỉnh tham số OpenCV 4.6, pipeline tiền xử lý fallback theo tầng nhanh (Gaussian denoise → chuẩn hóa ánh sáng nền → CLAHE + unsharp → 2× pyramid → inpaint che khuất), kiểm tra hợp lệ `solvePnP` + fallback `SOLVEPNP_ITERATIVE`, hỗ trợ đầy đủ 8 bãi đáp lồng đồng tâm (ID `1–8` / `11–18`), và tích hợp `TargetPoseEKF` với reset trạng thái stale sau dropout `> 0.5 s` (`ekf_reset_timeout_sec`).
+  - **Gazebo & SITL (`arena_spawner.py`, `landing_arena.sdf`, `x500_mono_cam_down/model.sdf`, `scripts/run_sim.sh`):** Bổ sung `gz-sim-wind-effects-system` + `<wind>` vào cả `arena_spawner.py` (mọi sân 8 bãi + 6 vật cản sinh ngẫu nhiên) và `landing_arena.sdf`, camera Gaussian noise trên `x500_mono_cam_down`, tùy chọn CLI/env `--scenario <clean|windy|noisy|stress>`, `--wind`, `--wind-gust`, `--camera-noise`, `--seed`, `--skip-spawn`, `--headless`, và tự định vị `gz` trong shell non-interactive mà vẫn giữ nguyên cô lập `gz_transport_vendor` của Phiên 7.
+  - **Điều khiển, An toàn & Phần cứng thật (`mission_state_machine.py`, `landmark_map_node.py`, `mission_params.yaml`, `mission_params_real.yaml`):** Giữ trọn kiến trúc module 8 bãi (`ObstacleAvoidancePlanner` A\*+APF, `DeliveryManager` A\*+2opt + `RETURN_HOME`, `SafetyMonitor`, `PrecisionLandingPID`, `SmoothCarrotPlanner`), bổ sung tương thích uORB versioned PX4 v1.18 (`_px4_topic` cho cả `VehicleLocalPosition`, `VehicleStatus`, `BatteryStatus` — vẫn tương thích v1.15/v1.16), tích hợp cửa sổ grace/coast mất dấu ngắn (`marker_loss_grace_sec: 0.30 s`) chống trôi gió, và đồng bộ toàn bộ tham số module với mặc định an toàn vào `mission_params_real.yaml` (`use_real:=true`).
+- 📊 Kết quả kiểm thử trước khi hợp nhất (4 bãi + 3 vật cản tĩnh trên PX4 v1.18 + Gazebo Harmonic):
+  - **`clean`:** 4/4 `SUCCESS`, `Mean err_xy = 1.61 cm`, `Max = 2.44 cm`, `marker_loss_count = 0`, 0 va chạm.
+  - **`stress`** (gió `3.5/2.0 m/s` + gust `1.0` + camera noise `0.035`): 4/4 `SUCCESS`, `Mean err_xy = 1.98 cm`, `Max = 3.49 cm`, `marker_loss_count = 0`, 0 va chạm.
 
 ---
 

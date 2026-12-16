@@ -1,5 +1,5 @@
 # ==============================================================================
-# Configuration for Drone NCKH - Stage A (PX4 SITL + Gazebo Harmonic + ROS 2)
+# Configuration for Drone NCKH - Modular 8-Pad + Obstacle Avoidance (SITL)
 # ==============================================================================
 
 vision_node:
@@ -7,19 +7,22 @@ vision_node:
     image_topic: "/camera/image_raw"
     camera_info_topic: "/camera/camera_info"
     aruco_dictionary: "DICT_6X6_50"
-    detector_backend: "opencv_raruco"   # Future: "aruco_nano_pybind"
+    detector_backend: "opencv_raruco"
     enable_clahe: true
     enable_pyramid: true
     publish_debug_image: true
     show_debug_window: true
+    use_ekf_pose: true
+    ekf_reset_timeout_sec: 0.5
+    ekf_process_noise_pos: 0.015
+    ekf_process_noise_vel: 0.35
+    ekf_max_innovation_m: 0.85
 
-    # Concentric nested RArUco pad mapping (1.0m x 1.0m pad = 1024x1024 px):
-    # Pad IDs 1-4 embed small marker IDs [11..14] concentrically inside large IDs [1..4].
-    large_marker_ids: [1, 2, 3, 4]
-    small_marker_ids: [11, 12, 13, 14]
-    large_marker_size_m: 0.75           # 768 px / 1024 px
-    small_marker_size_m: 0.125          # 128 px / 1024 px
-    # Both markers share the exact pad center (0.0, 0.0) -> zero offset jump on handoff
+    # Concentric nested RArUco pad mapping (8 pads: large IDs 1-8, small IDs 11-18)
+    large_marker_ids: [1, 2, 3, 4, 5, 6, 7, 8]
+    small_marker_ids: [11, 12, 13, 14, 15, 16, 17, 18]
+    large_marker_size_m: 0.75
+    small_marker_size_m: 0.125
     large_marker_offset_x_m: 0.0
     large_marker_offset_y_m: 0.0
     small_marker_offset_x_m: 0.0
@@ -30,72 +33,77 @@ vision_node:
     fallback_fy: 320.0
     fallback_cx: 320.0
     fallback_cy: 240.0
-    # Camera mount offset relative to base_link in Body FRD (m)
     camera_offset_x_m: 0.10
     camera_offset_y_m: 0.0
     camera_offset_z_m: 0.05
 
-    # Multi-ID target tracking & temporary marker loss settings
     default_target_pad_id: 1
     temp_lost_timeout_sec: 1.5
-    marker_size_overrides_json: "{}"   # Optional per-ID size map, e.g. '{"5": 0.25}'
+    marker_size_overrides_json: "{}"
 
 landmark_map_node:
   ros__parameters:
     moving_average_window: 10
     min_observations_to_lock: 3
-    target_pad_ids: [1, 2, 3, 4]
+    target_pad_ids: [1, 2, 3, 4, 5, 6, 7, 8]
 
 mission_state_machine:
   ros__parameters:
-    # Search & flight geometry (PX4 Local NED: Z is negative upward)
+    # Search & flight geometry for 14m x 14m arena (PX4 Local NED)
     search_altitude_m: 4.0
     transit_altitude_m: 3.0
     cruise_speed_mps: 0.9
     climb_speed_mps: 0.7
-    lawnmower_x_min: 0.0
-    lawnmower_x_max: 10.0
-    lawnmower_y_min: 0.0
-    lawnmower_y_max: 10.0
-    lawnmower_lane_spacing_m: 2.5
-    waypoint_tolerance_m: 0.35
+    lawnmower_x_min: 0.5
+    lawnmower_x_max: 13.5
+    lawnmower_y_min: 0.5
+    lawnmower_y_max: 13.5
+    lawnmower_lane_spacing_m: 2.6
+    waypoint_tolerance_m: 0.45
 
-    # Precision landing control (PID in Body/NED frame)
+    # Map-based obstacle avoidance (A* + APF)
+    obstacle_map_path: "config/arena_layout.json"
+    obstacle_safety_margin_m: 0.95
+    obstacle_grid_resolution_m: 0.25
+
+    # Delivery order management & route optimization
+    delivery_mode: "multi_stop"          # "multi_stop" | "hub_and_spoke"
+    return_to_home: true
+    enable_route_optimization: true
+
+    # Safety monitor (PX4 BatteryStatus RTL + pre-touchdown landing zone checks)
+    enable_battery_check: true
+    battery_min_remaining_pct: 20.0
+    battery_reserve_per_meter_pct: 0.25
+    battery_min_voltage_v: 13.6
+    max_landing_tilt_deg: 12.0
+    max_touchdown_speed_mps: 0.55
+    min_pad_obstacle_clearance_m: 0.85
+
+    # Precision landing control (delegated to pid_controller.py)
     kp_xy: 0.55
     ki_xy: 0.10
     kd_xy: 0.24
     max_horiz_vel_mps: 0.32
-    descent_speed_far_mps: 0.28      # Smooth ramp upper bound (z >= 2.0 m)
-    descent_speed_near_mps: 0.10     # Smooth ramp lower bound near touchdown_altitude_m
+    descent_speed_far_mps: 0.28
+    descent_speed_near_mps: 0.10
     align_tolerance_far_m: 0.35
     align_tolerance_final_m: 0.04
-    touchdown_altitude_m: 0.38       # Concentric small marker stays centered down to ~0.20 m
-    touchdown_timeout_sec: 10.0      # Safety timeout if hover alignment cannot converge
+    touchdown_altitude_m: 0.38
+    touchdown_timeout_sec: 10.0
     blind_descent_on_loss: false
     stable_hold_sec: 0.35
     marker_loss_grace_sec: 0.30      # Coast smoothly over 1-6 dropped frames before counting loss
     marker_loss_timeout_sec: 2.0     # Mid-altitude loss timeout before TRANSIT_TO_PAD recovery
     marker_loss_low_alt_timeout_sec: 0.60
 
-    # Static obstacle avoidance in PX4 Local NED: [[north_m, east_m, radius_m, height_m], ...]
-    # Matches gazebo/worlds/landing_arena.sdf (ENU->NED: N=y_enu, E=x_enu):
-    #   obstacle_center_tower: [5.0, 5.0, 0.60, 5.0]
-    #   obstacle_south_pillar: [2.5, 5.0, 0.35, 4.5]
-    #   obstacle_east_box:     [5.0, 7.5, 0.60, 3.6]
-    static_obstacles_json: "[[5.0, 5.0, 0.60, 5.0], [2.5, 5.0, 0.35, 4.5], [5.0, 7.5, 0.60, 3.6]]"
-    obstacle_safety_margin_m: 0.75
-    obstacle_vertical_margin_m: 0.60
     benchmark_csv_path: "logs/landing_benchmark.csv"
     enable_benchmark_log: true
     benchmark_log_dir: "benchmark_logs"
-    config_tag: "nested_a2"
+    config_tag: "delivery_8pad"
 
     # Landing & multi-pad transition behavior
-    # "force_disarm" -> VehicleCommand param2=21196 (default in SITL)
-    # "auto_land"    -> PX4 NAV_LAND
     landing_mode: "auto_land"
-    # "hover_transit" -> climb to transit_altitude_m and go to next pad without disarming
-    # "disarm_rearm"  -> disarm, wait rearm_wait_sec, re-arm & takeoff to next pad
     pad_transition_mode: "disarm_rearm"
-    rearm_wait_sec: 5.0
-    target_pad_sequence: [1, 2, 3, 4]
+    rearm_wait_sec: 4.0
+    target_pad_sequence: [1, 2, 3, 4, 5, 6, 7, 8]

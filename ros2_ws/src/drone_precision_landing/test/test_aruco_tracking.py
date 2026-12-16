@@ -257,6 +257,34 @@ def test_low_altitude_transition_with_clipped_large_marker():
             assert dets[0].scale_type == "small"
 
 
+def test_all_8_nested_pads_detection_and_mapping():
+    from pathlib import Path
+    import cv2
+
+    models_dir = Path(__file__).resolve().parents[4] / "gazebo" / "models"
+    detector = OpenCVRArUcoDetector(
+        dict_name="DICT_6X6_50",
+        large_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+        small_ids=[11, 12, 13, 14, 15, 16, 17, 18],
+        large_size_m=0.75,
+        small_size_m=0.125,
+        large_offset_xy=(0.0, 0.0),
+        small_offset_xy=(0.0, 0.0),
+    )
+    k, d = _camera_intrinsics()
+
+    for pad_id in range(1, 9):
+        tex = models_dir / f"raruco_pad_{pad_id}" / "materials" / "textures" / f"raruco_pad_{pad_id}.png"
+        pad_img = cv2.imread(str(tex))
+        assert pad_img is not None, f"Missing texture {tex}"
+        for z_m, expected_scale in ((2.5, "large"), (0.45, "small")):
+            frame = _render_projected_pad(pad_img, k, d, z_m=z_m)
+            dets = detector.detect(frame, k, d)
+            assert len(dets) == 1, f"Failed to detect pad {pad_id} at z={z_m}"
+            assert dets[0].pad_id == pad_id
+            assert dets[0].scale_type == expected_scale
+
+
 def test_target_pad_tracker_handles_temp_loss_recovery_and_switch():
     tracker = TargetPadTracker(target_pad_id=2, temp_lost_timeout_sec=1.5)
     pad1 = {"pad_id": 1, "marker_id": 1, "x_body": 0.1, "y_body": -0.2, "z_body": 1.5, "yaw_cam": 0.0}

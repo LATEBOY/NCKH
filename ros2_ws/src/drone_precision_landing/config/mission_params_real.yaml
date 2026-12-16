@@ -14,9 +14,16 @@ vision_node:
     publish_debug_image: false          # Save CPU/bandwidth on Pi 5 during flight
     show_debug_window: false
 
+    # TargetPoseEKF smoothing (resets cleanly after > 0.5 s dropout for zero-lag re-acquisition)
+    use_ekf_pose: true
+    ekf_reset_timeout_sec: 0.5
+    ekf_process_noise_pos: 0.015
+    ekf_process_noise_vel: 0.35
+    ekf_max_innovation_m: 0.85
+
     # Concentric nested RArUco pad mapping (measure exact printed pad sizes before flight!)
-    large_marker_ids: [1, 2, 3, 4]
-    small_marker_ids: [11, 12, 13, 14]
+    large_marker_ids: [1, 2, 3, 4, 5, 6, 7, 8]
+    small_marker_ids: [11, 12, 13, 14, 15, 16, 17, 18]
     large_marker_size_m: 0.75
     small_marker_size_m: 0.125
     large_marker_offset_x_m: 0.0
@@ -35,9 +42,9 @@ vision_node:
     camera_offset_y_m: 0.0
     camera_offset_z_m: 0.05
 
-    # Stronger EMA smoothing below 1.2 m to suppress ground-effect & frame vibration
-    ema_altitude_threshold_m: 1.2
-    ema_alpha_low_alt: 0.35
+    default_target_pad_id: 1
+    temp_lost_timeout_sec: 1.5
+    marker_size_overrides_json: "{}"
 
 landmark_map_node:
   ros__parameters:
@@ -62,6 +69,25 @@ mission_state_machine:
     lawnmower_lane_spacing_m: 2.0
     waypoint_tolerance_m: 0.40
 
+    # Map-based obstacle avoidance (leave empty unless a site-specific obstacle map JSON is supplied)
+    obstacle_map_path: ""
+    obstacle_safety_margin_m: 1.0
+    obstacle_grid_resolution_m: 0.25
+
+    # Delivery order management (safe single-pad real-flight defaults)
+    delivery_mode: "multi_stop"
+    return_to_home: false
+    enable_route_optimization: false
+
+    # Safety monitor (conservative 4S LiPo & outdoor landing-zone thresholds)
+    enable_battery_check: true
+    battery_min_remaining_pct: 25.0
+    battery_reserve_per_meter_pct: 0.35
+    battery_min_voltage_v: 14.0
+    max_landing_tilt_deg: 10.0
+    max_touchdown_speed_mps: 0.45
+    min_pad_obstacle_clearance_m: 1.0
+
     # Conservative outer-loop PID for real F450 (accounts for camera->DDS->PX4 latency)
     kp_xy: 0.45
     ki_xy: 0.05
@@ -73,15 +99,12 @@ mission_state_machine:
     align_tolerance_final_m: 0.06    # Relaxed slightly for outdoor wind (6 cm)
     touchdown_altitude_m: 0.55       # Higher handoff than SITL to avoid baro/ground-effect oscillation
     touchdown_timeout_sec: 8.0
+    blind_descent_on_loss: false
     stable_hold_sec: 0.5
     marker_loss_grace_sec: 0.30      # Coast smoothly over brief frame drops in outdoor flight
     marker_loss_timeout_sec: 2.0
     marker_loss_low_alt_timeout_sec: 0.60
 
-    # Static obstacle avoidance in PX4 Local NED (populate site-specific obstacles before flight)
-    static_obstacles_json: "[]"
-    obstacle_safety_margin_m: 0.85
-    obstacle_vertical_margin_m: 0.70
     benchmark_csv_path: "/home/pi/drone_logs/landing_benchmark_real.csv"
     enable_benchmark_log: true
     benchmark_log_dir: "/home/pi/drone_logs/benchmark_logs"

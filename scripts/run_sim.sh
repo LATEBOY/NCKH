@@ -15,16 +15,20 @@ SIM_WIND_XYZ="${SIM_WIND_XYZ:-}"
 SIM_WIND_GUST="${SIM_WIND_GUST:-}"
 SIM_CAMERA_NOISE="${SIM_CAMERA_NOISE:-}"
 SIM_HEADLESS="${SIM_HEADLESS:-0}"
+ARENA_SEED="${ARENA_SEED:-}"
+SKIP_SPAWN="${SKIP_SPAWN:-0}"
 
 usage() {
     cat <<'EOF'
 Usage: scripts/run_sim.sh [OPTIONS]
 
-Options (override SIM_* env vars):
+Options (override SIM_* / ARENA_* env vars):
   --scenario <clean|windy|noisy|stress>  Preset scenario (default: clean)
   --wind "WX WY WZ"                      ENU wind velocity in m/s (e.g. "3.0 1.5 0.0")
   --wind-gust <STDDEV>                   Horizontal wind gust stddev in m/s (e.g. 0.8)
   --camera-noise <STDDEV>                Camera Gaussian noise stddev in [0,1] (e.g. 0.035)
+  --seed <INT>                           RNG seed for reproducible 8-pad + obstacle layout
+  --skip-spawn                           Keep existing landing_arena.sdf & config/arena_layout.json
   --headless                             Run Gazebo Harmonic server-only (-s)
   -h, --help                             Show this help message
 EOF
@@ -44,6 +48,11 @@ while [[ $# -gt 0 ]]; do
         --camera-noise)
             [[ $# -ge 2 ]] || { echo "[ERROR] --camera-noise requires a number"; exit 1; }
             SIM_CAMERA_NOISE="$2"; shift 2 ;;
+        --seed)
+            [[ $# -ge 2 ]] || { echo "[ERROR] --seed requires an integer"; exit 1; }
+            ARENA_SEED="$2"; shift 2 ;;
+        --skip-spawn)
+            SKIP_SPAWN=1; shift ;;
         --headless)
             SIM_HEADLESS=1; shift ;;
         -h|--help)
@@ -80,6 +89,14 @@ set +u
 if [[ -f "${PX4_DIR}/build/px4_sitl_default/rootfs/gz_env.sh" ]]; then
     source "${PX4_DIR}/build/px4_sitl_default/rootfs/gz_env.sh"
 fi
+# If system `gz` (apt gz-harmonic) is absent, source ROS 2 early so vendored gz_tools_vendor
+# provides `gz` and libgz-utils2 in non-interactive shells. When system `gz` IS installed, keep
+# ROS 2 unsourced until step [4/5] so gz_transport_vendor never shadows system gz-transport13.
+ROS_SOURCED=0
+if ! command -v gz >/dev/null 2>&1; then
+    source "/opt/ros/${ROS_DISTRO}/setup.bash"
+    ROS_SOURCED=1
+fi
 set -u
 
 # Isolate ROS 2 Python nodes from ~/.local packages (e.g. numpy 2.x breaking cv_bridge)
@@ -90,7 +107,7 @@ ACTIVE_WORLD_SDF="${BASE_WORLD_SDF}"
 ACTIVE_MODELS_DIR="${REPO_DIR}/gazebo/models"
 SIM_TMP_DIR=""
 
-# Validate numeric inputs and generate temporary SDF overlays only when wind or camera noise is enabled
+# Validate numeric inputs before modifying any files or launching processes
 OVERLAY_FLAGS="$(python3 - "${WIND_XYZ}" "${WIND_GUST}" "${CAMERA_NOISE}" <<'PY'
 import sys
 wind_parts = sys.argv[1].split()
@@ -117,6 +134,21 @@ cleanup() {
     fi
 }
 trap cleanup EXIT INT TERM
+
+cd "${REPO_DIR}"
+
+pkill -9 -f "px4|gz sim|MicroXRCEAgent" 2>/dev/null || true
+sleep 1
+
+# Generate random 8-pad + obstacle arena BEFORE applying wind SDF overlay so both stay in sync
+if [[ "${SKIP_SPAWN}" != "1" ]]; then
+    echo "[0/5] Generating random 8-pad + obstacle arena (set --seed / ARENA_SEED=<n> to reproduce, --skip-spawn to keep)..."
+    SPAWN_ARGS=(--num-pads "${NUM_PADS:-8}" --num-obstacles "${NUM_OBSTACLES:-6}" --arena-size "${ARENA_SIZE:-14.0}")
+    if [[ -n "${ARENA_SEED}" ]]; then
+        SPAWN_ARGS+=(--seed "${ARENA_SEED}")
+    fi
+    python3 "${REPO_DIR}/scripts/spawn_arena.py" "${SPAWN_ARGS[@]}"
+fi
 
 if [[ "${NEED_WIND_OVERLAY}" -eq 1 || "${NEED_CAM_OVERLAY}" -eq 1 ]]; then
     SIM_TMP_DIR="$(mktemp -d -t drone_nckh_sim.XXXXXX)"
@@ -177,15 +209,10 @@ fi
 
 # Make custom Gazebo models & worlds discoverable by Gazebo Harmonic
 export GZ_SIM_RESOURCE_PATH="${ACTIVE_MODELS_DIR}:${REPO_DIR}/gazebo/models:${REPO_DIR}/gazebo/worlds:${GZ_SIM_RESOURCE_PATH:-}"
-# Ensure PX4 v1.16 px4-rc.gzsim spawns the project's custom x500_mono_cam_down model
+# Ensure PX4 px4-rc.gzsim spawns the project's custom x500_mono_cam_down model
 export PX4_GZ_MODELS="${ACTIVE_MODELS_DIR}"
 
-echo "[SIM] scenario=${SIM_SCENARIO} wind=(${WIND_XYZ}) m/s gust=${WIND_GUST} m/s camera_noise=${CAMERA_NOISE} headless=${SIM_HEADLESS}"
-
-cd "${REPO_DIR}"
-
-pkill -9 -f "px4|gz sim|MicroXRCEAgent" 2>/dev/null || true
-sleep 1
+echo "[SIM] scenario=${SIM_SCENARIO} wind=(${WIND_XYZ}) m/s gust=${WIND_GUST} m/s camera_noise=${CAMERA_NOISE} headless=${SIM_HEADLESS} seed=${ARENA_SEED:-random} skip_spawn=${SKIP_SPAWN}"
 
 echo "[1/5] Starting MicroXRCEAgent (UDP port 8888)..."
 MicroXRCEAgent udp4 -p 8888 &
@@ -225,7 +252,9 @@ fi
 
 # Source ROS 2 only for ROS 2 nodes so its vendored gz libs do not shadow system gz-transport13 used by PX4/gz CLI
 set +u
-source "/opt/ros/${ROS_DISTRO}/setup.bash"
+if [[ "${ROS_SOURCED}" -eq 0 ]]; then
+    source "/opt/ros/${ROS_DISTRO}/setup.bash"
+fi
 source "${REPO_DIR}/ros2_ws/install/setup.bash"
 set -u
 

@@ -61,7 +61,7 @@
 
     <light type="directional" name="sun">
       <cast_shadows>true</cast_shadows>
-      <pose>0 0 15 0 0 0</pose>
+      <pose>0 0 18 0 0 0</pose>
       <diffuse>0.9 0.9 0.9 1</diffuse>
       <specular>0.3 0.3 0.3 1</specular>
       <direction>-0.3 0.2 -0.9</direction>
@@ -93,107 +93,201 @@
       </link>
     </model>
 
-    <!-- 4 RArUco Landing Pads distributed across a 10m x 10m arena -->
+    <!-- 8 Random Concentric RArUco Landing Pads (14m x 14m arena) -->
     <include>
       <uri>model://raruco_pad_1</uri>
       <name>raruco_pad_1</name>
-      <pose>2.5 2.5 0.005 0 0 0</pose>
+      <pose>3.49 6.74 0.005 0 0 0</pose>
     </include>
-
     <include>
       <uri>model://raruco_pad_2</uri>
       <name>raruco_pad_2</name>
-      <pose>7.5 2.5 0.005 0 0 0</pose>
+      <pose>6.88 6.15 0.005 0 0 0</pose>
     </include>
-
     <include>
       <uri>model://raruco_pad_3</uri>
       <name>raruco_pad_3</name>
-      <pose>7.5 7.5 0.005 0 0 0</pose>
+      <pose>6.96 9.52 0.005 0 0 0</pose>
     </include>
-
     <include>
       <uri>model://raruco_pad_4</uri>
       <name>raruco_pad_4</name>
-      <pose>2.5 7.5 0.005 0 0 0</pose>
+      <pose>10.82 5.43 0.005 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://raruco_pad_5</uri>
+      <name>raruco_pad_5</name>
+      <pose>6.67 2.98 0.005 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://raruco_pad_6</uri>
+      <name>raruco_pad_6</name>
+      <pose>10.96 8.41 0.005 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://raruco_pad_7</uri>
+      <name>raruco_pad_7</name>
+      <pose>2.53 9.36 0.005 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://raruco_pad_8</uri>
+      <name>raruco_pad_8</name>
+      <pose>10.81 11.79 0.005 0 0 0</pose>
     </include>
 
-    <!-- Static Obstacles (ENU -> PX4 Local NED: N=y, E=x, height=size_z) -->
-    <!-- 1. Center tower: ENU (5.0, 5.0, 2.5), size (0.8, 0.8, 5.0) -> NED (N=5.0, E=5.0, r=0.60, h=5.0) -->
-    <model name="obstacle_center_tower">
+    <!-- 6 Random Cylindrical Obstacles -->
+    <model name="obstacle_pillar_1">
       <static>true</static>
-      <pose>5.0 5.0 2.5 0 0 0</pose>
-      <link name="link">
-        <collision name="collision">
+      <pose>8.95 3.69 2.61 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
           <geometry>
-            <box>
-              <size>0.8 0.8 5.0</size>
-            </box>
+            <cylinder>
+              <radius>0.49</radius>
+              <length>5.22</length>
+            </cylinder>
           </geometry>
         </collision>
-        <visual name="visual">
+        <visual name="pillar_visual">
           <geometry>
-            <box>
-              <size>0.8 0.8 5.0</size>
-            </box>
+            <cylinder>
+              <radius>0.49</radius>
+              <length>5.22</length>
+            </cylinder>
           </geometry>
           <material>
-            <ambient>0.75 0.30 0.15 1</ambient>
-            <diffuse>0.80 0.35 0.18 1</diffuse>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
-
-    <!-- 2. South corridor pillar (between Pad 1 & Pad 2): ENU (5.0, 2.5, 2.25), r=0.35, h=4.5 -> NED (N=2.5, E=5.0, r=0.35, h=4.5) -->
-    <model name="obstacle_south_pillar">
+    <model name="obstacle_pillar_2">
       <static>true</static>
-      <pose>5.0 2.5 2.25 0 0 0</pose>
-      <link name="link">
-        <collision name="collision">
+      <pose>5.27 11.88 2.46 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
           <geometry>
             <cylinder>
-              <radius>0.35</radius>
-              <length>4.5</length>
+              <radius>0.58</radius>
+              <length>4.91</length>
             </cylinder>
           </geometry>
         </collision>
-        <visual name="visual">
+        <visual name="pillar_visual">
           <geometry>
             <cylinder>
-              <radius>0.35</radius>
-              <length>4.5</length>
+              <radius>0.58</radius>
+              <length>4.91</length>
             </cylinder>
           </geometry>
           <material>
-            <ambient>0.25 0.45 0.70 1</ambient>
-            <diffuse>0.30 0.50 0.75 1</diffuse>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
-
-    <!-- 3. East corridor box (between Pad 2 & Pad 3): ENU (7.5, 5.0, 1.8), size (0.8, 0.8, 3.6) -> NED (N=5.0, E=7.5, r=0.60, h=3.6) -->
-    <model name="obstacle_east_box">
+    <model name="obstacle_pillar_3">
       <static>true</static>
-      <pose>7.5 5.0 1.8 0 0 0</pose>
-      <link name="link">
-        <collision name="collision">
+      <pose>11.69 1.94 2.50 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
           <geometry>
-            <box>
-              <size>0.8 0.8 3.6</size>
-            </box>
+            <cylinder>
+              <radius>0.60</radius>
+              <length>4.99</length>
+            </cylinder>
           </geometry>
         </collision>
-        <visual name="visual">
+        <visual name="pillar_visual">
           <geometry>
-            <box>
-              <size>0.8 0.8 3.6</size>
-            </box>
+            <cylinder>
+              <radius>0.60</radius>
+              <length>4.99</length>
+            </cylinder>
           </geometry>
           <material>
-            <ambient>0.55 0.55 0.50 1</ambient>
-            <diffuse>0.60 0.60 0.55 1</diffuse>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="obstacle_pillar_4">
+      <static>true</static>
+      <pose>2.80 1.82 2.71 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.62</radius>
+              <length>5.41</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="pillar_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.62</radius>
+              <length>5.41</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="obstacle_pillar_5">
+      <static>true</static>
+      <pose>4.90 4.63 2.52 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.64</radius>
+              <length>5.04</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="pillar_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.64</radius>
+              <length>5.04</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="obstacle_pillar_6">
+      <static>true</static>
+      <pose>8.84 8.08 2.59 0 0 0</pose>
+      <link name="pillar_link">
+        <collision name="pillar_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.48</radius>
+              <length>5.18</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="pillar_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.48</radius>
+              <length>5.18</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.85 0.30 0.15 1</ambient>
+            <diffuse>0.90 0.35 0.15 1</diffuse>
           </material>
         </visual>
       </link>
