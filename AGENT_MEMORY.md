@@ -185,9 +185,10 @@ d:\DRONE_NCKH\
   - **Thị giác (`aruco_detector.py`, `vision_node.py`, `test_aruco_tracking.py`):** Tinh chỉnh tham số OpenCV 4.6, pipeline tiền xử lý fallback theo tầng nhanh (Gaussian denoise → chuẩn hóa ánh sáng nền → CLAHE + unsharp → 2× pyramid → inpaint che khuất), kiểm tra hợp lệ `solvePnP` + fallback `SOLVEPNP_ITERATIVE`, hỗ trợ đầy đủ 8 bãi đáp lồng đồng tâm (ID `1–8` / `11–18`), và tích hợp `TargetPoseEKF` với reset trạng thái stale sau dropout `> 0.5 s` (`ekf_reset_timeout_sec`).
   - **Gazebo & SITL (`arena_spawner.py`, `landing_arena.sdf`, `x500_mono_cam_down/model.sdf`, `scripts/run_sim.sh`):** Bổ sung `gz-sim-wind-effects-system` + `<wind>` vào cả `arena_spawner.py` (mọi sân 8 bãi + 6 vật cản sinh ngẫu nhiên) và `landing_arena.sdf`, camera Gaussian noise trên `x500_mono_cam_down`, tùy chọn CLI/env `--scenario <clean|windy|noisy|stress>`, `--wind`, `--wind-gust`, `--camera-noise`, `--seed`, `--skip-spawn`, `--headless`, và tự định vị `gz` trong shell non-interactive mà vẫn giữ nguyên cô lập `gz_transport_vendor` của Phiên 7.
   - **Điều khiển, An toàn & Phần cứng thật (`mission_state_machine.py`, `landmark_map_node.py`, `mission_params.yaml`, `mission_params_real.yaml`):** Giữ trọn kiến trúc module 8 bãi (`ObstacleAvoidancePlanner` A\*+APF, `DeliveryManager` A\*+2opt + `RETURN_HOME`, `SafetyMonitor`, `PrecisionLandingPID`, `SmoothCarrotPlanner`), bổ sung tương thích uORB versioned PX4 v1.18 (`_px4_topic` cho cả `VehicleLocalPosition`, `VehicleStatus`, `BatteryStatus` — vẫn tương thích v1.15/v1.16), tích hợp cửa sổ grace/coast mất dấu ngắn (`marker_loss_grace_sec: 0.30 s`) chống trôi gió, và đồng bộ toàn bộ tham số module với mặc định an toàn vào `mission_params_real.yaml` (`use_real:=true`).
-- 📊 Kết quả kiểm thử trước khi hợp nhất (4 bãi + 3 vật cản tĩnh trên PX4 v1.18 + Gazebo Harmonic):
-  - **`clean`:** 4/4 `SUCCESS`, `Mean err_xy = 1.61 cm`, `Max = 2.44 cm`, `marker_loss_count = 0`, 0 va chạm.
-  - **`stress`** (gió `3.5/2.0 m/s` + gust `1.0` + camera noise `0.035`): 4/4 `SUCCESS`, `Mean err_xy = 1.98 cm`, `Max = 3.49 cm`, `marker_loss_count = 0`, 0 va chạm.
+- 📊 Kết quả kiểm thử sau hợp nhất (hệ thống hợp nhất 8 bãi + 6 cột vật cản + `RETURN_HOME`, Seed `128602`, PX4 v1.18 + Gazebo Harmonic + ROS 2 Jazzy):
+  - **Build & Unit Tests:** `colcon build --packages-select drone_precision_landing` **PASS**, `pytest` **19/19 PASS** (`test_aruco_tracking.py` + `test_modular_components.py`), `gz sdf -k` & `bash -n scripts/run_sim.sh` **PASS**.
+  - **Kịch bản `clean`** (`310.1 s`, tuyến A\*+2opt `[3, 8, 6, 4, 5, 2, 7, 1]`): **8/8 bãi đáp `SUCCESS` + `RETURN_HOME` (`MISSION_COMPLETE`)**, `Mean err_xy = 1.74 cm`, `Max err_xy = 2.84 cm` (Pad 5), **`marker_loss_count = 0`** cả 8/8 bãi, **0 va chạm** (min clearance `1.094 m` / 14,741 mẫu).
+  - **Kịch bản `stress`** (gió `3.5 2.0 0.0 m/s` + gust `1.0` + camera noise `0.035`, `311.1 s`, tuyến `[2, 5, 4, 6, 8, 3, 7, 1]`): **8/8 bãi đáp `SUCCESS` + `RETURN_HOME` (`MISSION_COMPLETE`)**, `Mean err_xy = 2.15 cm`, `Max err_xy = 3.74 cm` (Pad 7), **`marker_loss_count = 0`** cả 8/8 bãi, **0 va chạm** (min clearance `1.061 m` / 14,806 mẫu).
 
 ---
 
@@ -208,7 +209,7 @@ d:\DRONE_NCKH\
 - [x] Chạy kiểm thử lặp lại nhiều lượt và ghi nhận bảng thống kê sai số 4 bãi đáp (`compare_20261209_025825`: 12/12 lượt, Mean `3.59 cm`, Max `4.85 cm`; `20261216_001706_nested_a2`: Mean `1.01 cm`, Max `1.89 cm`)
 
 ### 🚀 Giai đoạn A3 & Phần cứng thật
-- [x] Giảm số lần mất dấu marker (`marker_loss_count = 0` cả 4/4 bãi), thêm 3 vật cản tĩnh + tránh vật cản, và kiểm thử kịch bản gió / nhiễu (`clean` & `stress`) trên SITL
+- [x] Hợp nhất kiến trúc module 8 bãi giao hàng (`A*+2opt` + `EKF` + `PID` + `SafetyMonitor` + `RETURN_HOME`) với detector chống mất dấu, tương thích PX4 v1.18, và kịch bản gió/nhiễu (`clean` & `stress`, Seed `128602`): **8/8 `SUCCESS` + `RETURN_HOME`**, `marker_loss_count = 0`, 0 va chạm, Mean `1.74 cm` (`clean`) / `2.15 cm` (`stress`), **19/19 pytest PASS**
 - [ ] Lắp ráp & bring-up phần cứng thật theo `REAL_HARDWARE_BRINGUP.md`
 
 ---
