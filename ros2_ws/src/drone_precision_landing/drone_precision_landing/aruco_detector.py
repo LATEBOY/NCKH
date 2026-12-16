@@ -63,6 +63,8 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
         enable_clahe: bool = True,
         enable_pyramid: bool = True,
         marker_size_overrides: Optional[Dict[int, float]] = None,
+        heavy_fallback_stride: int = 4,
+        recent_track_frames: int = 30,
     ) -> None:
         dict_id = getattr(cv2.aruco, dict_name, cv2.aruco.DICT_4X4_50)
         self._aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)
@@ -93,6 +95,10 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
 
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if enable_clahe else None
         self._enable_pyramid = enable_pyramid
+        self._heavy_fallback_stride = max(1, int(heavy_fallback_stride))
+        self._recent_track_frames = max(0, int(recent_track_frames))
+        self._empty_frame_count = 0
+        self._frames_since_hit = self._recent_track_frames + 1
 
     @staticmethod
     def _build_detector_params():
@@ -180,28 +186,35 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
         # Pass 1: fast denoised gray (handles clean + noisy frames directly)
         candidates = self._detect_mapped(smooth)
 
+        # Throttle heavy fallback passes (2-5) on sustained empty frames during cruise/transit
+        # while keeping them active immediately after a recent detection or every Nth empty frame.
+        run_heavy = (
+            self._frames_since_hit <= self._recent_track_frames
+            or (self._empty_frame_count % self._heavy_fallback_stride == 0)
+        )
+
         # Pass 2: local illumination normalization (cancels cast shadows / uneven lighting
         # that otherwise break OpenCV's per-marker global Otsu bit thresholding)
-        if not candidates:
+        if not candidates and run_heavy:
             bg = cv2.GaussianBlur(smooth, (0, 0), 15)
             norm = cv2.divide(smooth, np.maximum(bg, 1), scale=200)
             candidates = self._detect_mapped(norm)
 
         # Pass 3: CLAHE + mild unsharp mask on denoised gray (low contrast / motion blur)
-        if not candidates and self._clahe is not None:
+        if not candidates and run_heavy and self._clahe is not None:
             eq = self._clahe.apply(smooth)
             sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 2.0), -0.5, 0)
             candidates = self._detect_mapped(sharp)
 
         # Pass 4: optional 2x upscaled pyramid for high-altitude small-pixel markers
-        if not candidates and self._enable_pyramid:
+        if not candidates and run_heavy and self._enable_pyramid:
             h, w = smooth.shape[:2]
             up = cv2.resize(smooth, (w * 2, h * 2), interpolation=cv2.INTER_LINEAR)
             candidates = self._detect_mapped(up, scale_divisor=2.0)
 
         # Pass 5: occlusion recovery for compact colored foreign objects (leaf/paper).
         # Blur BGR first and cap mask coverage so sensor noise never triggers inpaint.
-        if not candidates:
+        if not candidates and run_heavy:
             blurred_bgr = cv2.GaussianBlur(bgr_image, (5, 5), 0)
             hsv = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2HSV)
             occ_mask = (hsv[:, :, 1] > 45).astype(np.uint8) * 255
@@ -210,6 +223,13 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
                 occ_mask = cv2.dilate(occ_mask, np.ones((5, 5), np.uint8), iterations=1)
                 reconstructed = cv2.inpaint(smooth, occ_mask, 5, cv2.INPAINT_TELEA)
                 candidates = self._detect_mapped(reconstructed)
+
+        if candidates:
+            self._frames_since_hit = 0
+            self._empty_frame_count = 0
+        else:
+            self._frames_since_hit += 1
+            self._empty_frame_count += 1
 
         by_pad: Dict[int, List[MarkerDetection]] = {}
         for mid, (corners, _) in candidates.items():

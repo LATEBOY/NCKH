@@ -391,3 +391,53 @@ def test_ros2_vision_and_synthetic_camera_end_to_end():
         vision_node.destroy_node()
         cam_node.destroy_node()
         rclpy.shutdown()
+
+
+def test_empty_frame_heavy_fallback_throttling():
+    pad_img, _ = _load_concentric_pad_and_detector()
+    detector = OpenCVRArUcoDetector(
+        dict_name="DICT_6X6_50",
+        large_ids=[1],
+        small_ids=[11],
+        large_size_m=0.75,
+        small_size_m=0.125,
+        large_offset_xy=(0.0, 0.0),
+        small_offset_xy=(0.0, 0.0),
+        heavy_fallback_stride=4,
+        recent_track_frames=2,
+    )
+    k, d = _camera_intrinsics()
+    blank = np.full((480, 640, 3), 210, dtype=np.uint8)
+
+    call_counts = []
+    orig_detect_mapped = detector._detect_mapped
+
+    def counted_detect_mapped(gray, scale_divisor=1.0):
+        call_counts[-1] += 1
+        return orig_detect_mapped(gray, scale_divisor=scale_divisor)
+
+    detector._detect_mapped = counted_detect_mapped
+
+    # Consecutive empty frames (stale state): stride=4 runs heavy passes only on index 0, 4, ...
+    for _ in range(5):
+        call_counts.append(0)
+        assert detector.detect(blank, k, d) == []
+    assert call_counts[0] > 1
+    assert call_counts[1:4] == [1, 1, 1]
+    assert call_counts[4] > 1
+
+    # Hit resets recent-track window so immediate dropouts run full heavy passes
+    hit_frame = _render_projected_pad(pad_img, k, d, z_m=2.0)
+    call_counts.append(0)
+    assert len(detector.detect(hit_frame, k, d)) == 1
+    assert call_counts[-1] == 1
+
+    for _ in range(3):
+        call_counts.append(0)
+        assert detector.detect(blank, k, d) == []
+    # First 3 empty frames after hit: frames_since_hit=0,1,2 <= recent_track_frames(2) -> full passes
+    assert all(c > 1 for c in call_counts[-3:])
+    # 4th empty frame exceeds recent_track_frames and has empty_frame_count=3 (not % 4) -> Pass 1 only
+    call_counts.append(0)
+    assert detector.detect(blank, k, d) == []
+    assert call_counts[-1] == 1

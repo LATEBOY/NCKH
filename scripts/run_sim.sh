@@ -223,8 +223,17 @@ if [[ "${SIM_HEADLESS}" == "1" ]]; then
     GZ_FLAGS+=(-s)
 fi
 
+GZ_ENV=()
+if [[ "${SIM_USE_NVIDIA:-1}" == "1" && -f "/usr/share/glvnd/egl_vendor.d/10_nvidia.json" ]]; then
+    GZ_ENV=(
+        __NV_PRIME_RENDER_OFFLOAD=1
+        __GLX_VENDOR_LIBRARY_NAME=nvidia
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+    )
+fi
+
 echo "[2/5] Starting Gazebo Harmonic ($(basename "${ACTIVE_WORLD_SDF}"))..."
-gz sim "${GZ_FLAGS[@]}" "${ACTIVE_WORLD_SDF}" &
+env "${GZ_ENV[@]}" gz sim "${GZ_FLAGS[@]}" "${ACTIVE_WORLD_SDF}" &
 sleep 4
 
 echo "[3/5] Starting PX4 SITL (x500_mono_cam_down in standalone Gazebo)..."
