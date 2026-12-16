@@ -165,6 +165,21 @@ d:\DRONE_NCKH\
   - Tốc độ thực tế giảm rõ rệt: `GRID_SEARCH` `vxy_max` `7.46 -> 1.21 m/s` (TB `0.79 m/s`), `ARM_AND_TAKEOFF` `vz_max` `3.19 -> 0.99 m/s`, `TRANSIT_TO_PAD` `vxy_max` `4.19 -> 1.33 m/s`, `VISUAL_APPROACH` `vz_max` `0.82 -> 0.44 m/s`, chạm đất `AUTO.LAND` `0.35 m/s`.
   - **4/4 bãi đáp `SUCCESS` (`touchdown_gated`, 0 retry, 4/4 KPI < 2 cm)**: `Mean err_xy = 0.0101 m (1.01 cm)`, `Max err_xy = 0.0189 m (1.89 cm)` (Pad 1: `1.89 cm`, Pad 2: `1.34 cm`, Pad 3: `0.58 cm`, Pad 4: `0.25 cm`).
 
+### Phiên 9 — 16/12/2026
+- ✅ Tái cấu trúc mã nguồn theo từng module độc lập trong `ros2_ws/src/drone_precision_landing/drone_precision_landing/`:
+  - `pid_controller.py`: PID 2D (`PrecisionLandingPID`) + `SmoothCarrotPlanner`.
+  - `ekf_estimator.py`: Bộ lọc EKF 6 trạng thái (`TargetPoseEKF`) làm mượt tọa độ `solvePnP` trong `vision_node.py`.
+  - `obstacle_avoidance.py`: Tránh vật cản dựa trên bản đồ (`ObstacleAvoidancePlanner`) dùng **A\* 8 hướng + làm mượt line-of-sight + khiên đẩy APF**.
+  - `arena_spawner.py` & `scripts/spawn_arena.py`: Tự động sinh 8 bãi đáp ArUco lồng đồng tâm (`raruco_pad_1..8`, ID lớn `1–8`, ID nhỏ `11–18`) + 6 cột vật cản ngẫu nhiên mỗi lượt chạy trong sân `14m × 14m`, xuất `gazebo/worlds/landing_arena.sdf` và `config/arena_layout.json` (ENU + PX4 NED).
+- ✅ Kiểm thử: `10/10` unit tests PASS (`test_aruco_tracking.py` + `test_modular_components.py`).
+- 📊 Kết quả bay thử SITL (`benchmark_logs/20261216_223201_modular_8pad`, Seed `656715`, 8 bãi ngẫu nhiên + 6 vật cản):
+  - **8/8 bãi đáp `SUCCESS` (`MISSION_COMPLETE`, `touchdown_gated`, 0 va chạm, 8/8 KPI < 5 cm)**:
+  - `Mean err_xy = 0.0194 m (1.94 cm)`, `Max err_xy = 0.0340 m (3.40 cm)` (Pad 1: `1.79 cm`, Pad 2: `0.99 cm`, Pad 3: `3.40 cm`, Pad 4: `1.13 cm`, Pad 5: `2.57 cm`, Pad 6: `1.32 cm`, Pad 7: `3.24 cm`, Pad 8: `1.07 cm`).
+- ✅ Nâng cấp nhiệm vụ Giao hàng tự động & An toàn:
+  - `delivery_manager.py`: Quản lý đơn hàng (`/delivery/orders`, `/delivery/status`), tối ưu lộ trình **A\* + Nearest-Neighbor + 2-opt**, hỗ trợ `multi_stop` và `hub_and_spoke`, tự quay về **Home `(0, 0)` (`RETURN_HOME`)**.
+  - `safety_monitor.py`: Giám sát pin PX4 (`/fmu/out/battery_status`) tính ngân sách năng lượng từng chặng + RTL an toàn, kiểm tra khoảng cách vật cản / góc nghiêng / tốc độ trôi ngang trước khi chạm đất.
+  - `12/12` unit tests PASS; bay thử SITL (`benchmark_logs/20261216_224834_delivery_8pad`): lộ trình tối ưu `[3, 8, 6, 4, 5, 2, 1, 7]` (`35.3 m`), **8/8 `SUCCESS` + `Returned Home safely`**, `Mean err_xy = 2.01 cm`, `Max err_xy = 2.61 cm`.
+
 ---
 
 ## 🗺️ Roadmap / Việc cần làm tiếp theo

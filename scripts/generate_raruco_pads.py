@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Generate multi-scale RArUco-style landing pad textures (IDs 1-4) for Gazebo."""
+"""Generate multi-scale RArUco-style landing pad textures (IDs 1-N) for Gazebo."""
 
+import argparse
 from pathlib import Path
 import sys
 
@@ -64,12 +65,16 @@ def build_pad_texture(pad_id: int, aruco_dict) -> np.ndarray:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate concentric RArUco pad textures.")
+    parser.add_argument("--num-pads", type=int, default=8, help="Number of pads to generate (default: 8)")
+    args = parser.parse_args()
+
     repo_dir = Path(__file__).resolve().parent.parent
     models_dir = repo_dir / "gazebo" / "models"
     dict_id = getattr(cv2.aruco, ARUCO_DICT_NAME)
     aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)
 
-    for pad_id in range(1, 5):
+    for pad_id in range(1, args.num_pads + 1):
         tex_dir = models_dir / f"raruco_pad_{pad_id}" / "materials" / "textures"
         tex_dir.mkdir(parents=True, exist_ok=True)
         out_path = tex_dir / f"raruco_pad_{pad_id}.png"

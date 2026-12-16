@@ -43,6 +43,15 @@ trap cleanup EXIT INT TERM
 pkill -9 -f "px4|gz sim|MicroXRCEAgent" 2>/dev/null || true
 sleep 1
 
+if [[ "${SKIP_SPAWN:-0}" != "1" ]]; then
+    echo "[0/5] Generating random 8-pad + obstacle arena (set ARENA_SEED=<n> to reproduce, SKIP_SPAWN=1 to keep)..."
+    SPAWN_ARGS=(--num-pads "${NUM_PADS:-8}" --num-obstacles "${NUM_OBSTACLES:-6}" --arena-size "${ARENA_SIZE:-14.0}")
+    if [[ -n "${ARENA_SEED:-}" ]]; then
+        SPAWN_ARGS+=(--seed "${ARENA_SEED}")
+    fi
+    python3 "${REPO_DIR}/scripts/spawn_arena.py" "${SPAWN_ARGS[@]}"
+fi
+
 echo "[1/5] Starting MicroXRCEAgent (UDP port 8888)..."
 MicroXRCEAgent udp4 -p 8888 &
 sleep 1

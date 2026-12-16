@@ -1,5 +1,7 @@
-"""Mission state machine: Takeoff -> Lawnmower Search -> Multi-Pad Precision Landing."""
+"""Mission state machine: Takeoff -> Search -> Route-Optimized Delivery -> Safety-Gated Landing -> RTL."""
 
+import csv
+from datetime import datetime
 from enum import Enum, auto
 import json
 import math
@@ -8,8 +10,17 @@ from typing import Dict, List, Optional, Tuple
 import yaml
 
 from drone_precision_landing.benchmark_logger import BenchmarkLogger
+from drone_precision_landing.delivery_manager import DeliveryManager
+from drone_precision_landing.obstacle_avoidance import ObstacleAvoidancePlanner
+from drone_precision_landing.pid_controller import (
+    PIDConfig,
+    PrecisionLandingPID,
+    SmoothCarrotPlanner,
+)
+from drone_precision_landing.safety_monitor import SafetyConfig, SafetyMonitor
 
 from px4_msgs.msg import (
+    BatteryStatus,
     OffboardControlMode,
     TrajectorySetpoint,
     VehicleAttitude,
@@ -20,7 +31,7 @@ from px4_msgs.msg import (
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
-from std_msgs.msg import String
+from std_msgs.msg import Int32, String
 
 
 class MissionState(Enum):
@@ -30,6 +41,7 @@ class MissionState(Enum):
     TRANSIT_TO_PAD = auto()
     VISUAL_APPROACH = auto()
     WAIT_REARM = auto()
+    RETURN_HOME = auto()
     MISSION_COMPLETE = auto()
 
 
@@ -52,75 +64,128 @@ def _generate_lawnmower(
 
 
 class MissionStateMachine(Node):
-    """Controls PX4 Offboard flight through search, mapping, and landing on pads 1-4."""
+    """Autonomous delivery state machine with PID, A*+APF avoidance, route optimization, and safety checks."""
 
     def __init__(self) -> None:
         super().__init__("mission_state_machine")
 
+        # Flight geometry & search parameters
         self.declare_parameter("search_altitude_m", 4.0)
-        self.declare_parameter("transit_altitude_m", 2.5)
+        self.declare_parameter("transit_altitude_m", 3.0)
         self.declare_parameter("cruise_speed_mps", 0.9)
         self.declare_parameter("climb_speed_mps", 0.7)
-        self.declare_parameter("lawnmower_x_min", 0.0)
-        self.declare_parameter("lawnmower_x_max", 10.0)
-        self.declare_parameter("lawnmower_y_min", 0.0)
-        self.declare_parameter("lawnmower_y_max", 10.0)
-        self.declare_parameter("lawnmower_lane_spacing_m", 2.5)
-        self.declare_parameter("waypoint_tolerance_m", 0.35)
+        self.declare_parameter("lawnmower_x_min", 0.5)
+        self.declare_parameter("lawnmower_x_max", 13.5)
+        self.declare_parameter("lawnmower_y_min", 0.5)
+        self.declare_parameter("lawnmower_y_max", 13.5)
+        self.declare_parameter("lawnmower_lane_spacing_m", 2.6)
+        self.declare_parameter("waypoint_tolerance_m", 0.45)
 
-        self.declare_parameter("kp_xy", 0.70)
-        self.declare_parameter("ki_xy", 0.12)
-        self.declare_parameter("kd_xy", 0.20)
-        self.declare_parameter("max_horiz_vel_mps", 0.8)
-        self.declare_parameter("descent_speed_far_mps", 0.45)
-        self.declare_parameter("descent_speed_near_mps", 0.22)
+        # Obstacle avoidance parameters
+        self.declare_parameter("obstacle_map_path", "config/arena_layout.json")
+        self.declare_parameter("obstacle_safety_margin_m", 0.95)
+        self.declare_parameter("obstacle_grid_resolution_m", 0.25)
+
+        # Delivery & route optimization parameters
+        self.declare_parameter("delivery_mode", "multi_stop")  # "multi_stop" | "hub_and_spoke"
+        self.declare_parameter("return_to_home", True)
+        self.declare_parameter("enable_route_optimization", True)
+        self.declare_parameter("target_pad_sequence", [1, 2, 3, 4, 5, 6, 7, 8])
+
+        # Safety monitor parameters (battery RTL + landing zone safety)
+        self.declare_parameter("enable_battery_check", True)
+        self.declare_parameter("battery_min_remaining_pct", 20.0)
+        self.declare_parameter("battery_reserve_per_meter_pct", 0.25)
+        self.declare_parameter("battery_min_voltage_v", 13.6)
+        self.declare_parameter("max_landing_tilt_deg", 12.0)
+        self.declare_parameter("max_touchdown_speed_mps", 0.55)
+        self.declare_parameter("min_pad_obstacle_clearance_m", 0.85)
+
+        # PID & precision landing parameters
+        self.declare_parameter("kp_xy", 0.55)
+        self.declare_parameter("ki_xy", 0.10)
+        self.declare_parameter("kd_xy", 0.24)
+        self.declare_parameter("max_horiz_vel_mps", 0.32)
+        self.declare_parameter("descent_speed_far_mps", 0.28)
+        self.declare_parameter("descent_speed_near_mps", 0.10)
         self.declare_parameter("align_tolerance_far_m", 0.35)
-        self.declare_parameter("align_tolerance_final_m", 0.05)
-        self.declare_parameter("touchdown_altitude_m", 0.50)
-        self.declare_parameter("touchdown_timeout_sec", 6.0)
+        self.declare_parameter("align_tolerance_final_m", 0.04)
+        self.declare_parameter("touchdown_altitude_m", 0.38)
+        self.declare_parameter("touchdown_timeout_sec", 10.0)
         self.declare_parameter("blind_descent_on_loss", False)
-        self.declare_parameter("stable_hold_sec", 0.5)
+        self.declare_parameter("stable_hold_sec", 0.35)
+
+        # Logging & mission mode parameters
         self.declare_parameter("benchmark_csv_path", "logs/landing_benchmark.csv")
         self.declare_parameter("enable_benchmark_log", True)
         self.declare_parameter("benchmark_log_dir", "benchmark_logs")
-        self.declare_parameter("config_tag", "baseline")
+        self.declare_parameter("config_tag", "delivery_8pad")
         self.declare_parameter("params_file_path", "")
-
-        self.declare_parameter("landing_mode", "force_disarm")
+        self.declare_parameter("landing_mode", "auto_land")
         self.declare_parameter("pad_transition_mode", "disarm_rearm")
-        self.declare_parameter("rearm_wait_sec", 3.0)
-        self.declare_parameter("target_pad_sequence", [1, 2, 3, 4])
+        self.declare_parameter("rearm_wait_sec", 4.0)
         self.declare_parameter("single_pad_mode", False)
         self.declare_parameter("manual_takeoff_handoff", False)
 
         self._search_alt = float(self.get_parameter("search_altitude_m").value)
         self._transit_alt = float(self.get_parameter("transit_altitude_m").value)
-        self._cruise_speed = max(0.2, float(self.get_parameter("cruise_speed_mps").value))
-        self._climb_speed = max(0.2, float(self.get_parameter("climb_speed_mps").value))
         self._wp_tol = float(self.get_parameter("waypoint_tolerance_m").value)
-        self._kp_xy = float(self.get_parameter("kp_xy").value)
-        self._ki_xy = float(self.get_parameter("ki_xy").value)
-        self._kd_xy = float(self.get_parameter("kd_xy").value)
-        self._max_vel = float(self.get_parameter("max_horiz_vel_mps").value)
-        self._vz_far = float(self.get_parameter("descent_speed_far_mps").value)
-        self._vz_near = float(self.get_parameter("descent_speed_near_mps").value)
-        self._tol_far = float(self.get_parameter("align_tolerance_far_m").value)
-        self._tol_final = float(self.get_parameter("align_tolerance_final_m").value)
-        self._touchdown_alt = float(self.get_parameter("touchdown_altitude_m").value)
         self._touchdown_timeout = float(self.get_parameter("touchdown_timeout_sec").value)
         self._blind_descent_on_loss = bool(self.get_parameter("blind_descent_on_loss").value)
-        self._last_pad_ned: Optional[tuple] = None
         self._stable_hold = float(self.get_parameter("stable_hold_sec").value)
         self._benchmark_csv = str(self.get_parameter("benchmark_csv_path").value)
         self._landing_mode = str(self.get_parameter("landing_mode").value)
         self._transition_mode = str(self.get_parameter("pad_transition_mode").value)
         self._rearm_wait = float(self.get_parameter("rearm_wait_sec").value)
-        self._pad_queue: List[int] = [int(p) for p in self.get_parameter("target_pad_sequence").value]
+        self._return_to_home = bool(self.get_parameter("return_to_home").value)
+        self._enable_route_opt = bool(self.get_parameter("enable_route_optimization").value)
         self._single_pad_mode = bool(self.get_parameter("single_pad_mode").value)
         self._manual_handoff = bool(self.get_parameter("manual_takeoff_handoff").value)
-        if self._single_pad_mode and len(self._pad_queue) > 1:
-            self._pad_queue = [self._pad_queue[0]]
 
+        init_pads = [int(p) for p in self.get_parameter("target_pad_sequence").value]
+        if self._single_pad_mode and len(init_pads) > 1:
+            init_pads = [init_pads[0]]
+
+        # Modular sub-components
+        self._pid_cfg = PIDConfig(
+            kp_xy=float(self.get_parameter("kp_xy").value),
+            ki_xy=float(self.get_parameter("ki_xy").value),
+            kd_xy=float(self.get_parameter("kd_xy").value),
+            max_horiz_vel_mps=float(self.get_parameter("max_horiz_vel_mps").value),
+            descent_speed_far_mps=float(self.get_parameter("descent_speed_far_mps").value),
+            descent_speed_near_mps=float(self.get_parameter("descent_speed_near_mps").value),
+            align_tolerance_far_m=float(self.get_parameter("align_tolerance_far_m").value),
+            align_tolerance_final_m=float(self.get_parameter("align_tolerance_final_m").value),
+            touchdown_altitude_m=float(self.get_parameter("touchdown_altitude_m").value),
+        )
+        self._pid = PrecisionLandingPID(self._pid_cfg)
+        self._carrot = SmoothCarrotPlanner(
+            cruise_speed_mps=float(self.get_parameter("cruise_speed_mps").value),
+            climb_speed_mps=float(self.get_parameter("climb_speed_mps").value),
+        )
+        self._avoidance = ObstacleAvoidancePlanner.from_layout_file(
+            layout_path=str(self.get_parameter("obstacle_map_path").value),
+            safety_margin_m=float(self.get_parameter("obstacle_safety_margin_m").value),
+            grid_resolution_m=float(self.get_parameter("obstacle_grid_resolution_m").value),
+        )
+        self._delivery = DeliveryManager(
+            initial_pad_ids=init_pads,
+            delivery_mode=str(self.get_parameter("delivery_mode").value),
+            home_ned=(0.0, 0.0),
+        )
+        self._safety = SafetyMonitor(
+            SafetyConfig(
+                enable_battery_check=bool(self.get_parameter("enable_battery_check").value),
+                battery_min_remaining_pct=float(self.get_parameter("battery_min_remaining_pct").value),
+                battery_reserve_per_meter_pct=float(self.get_parameter("battery_reserve_per_meter_pct").value),
+                battery_min_voltage_v=float(self.get_parameter("battery_min_voltage_v").value),
+                max_landing_tilt_deg=float(self.get_parameter("max_landing_tilt_deg").value),
+                max_touchdown_speed_mps=float(self.get_parameter("max_touchdown_speed_mps").value),
+                min_pad_obstacle_clearance_m=float(self.get_parameter("min_pad_obstacle_clearance_m").value),
+            )
+        )
+
+        # Search waypoints & active obstacle-free sub-path
         self._waypoints = _generate_lawnmower(
             float(self.get_parameter("lawnmower_x_min").value),
             float(self.get_parameter("lawnmower_x_max").value),
@@ -129,38 +194,39 @@ class MissionStateMachine(Node):
             float(self.get_parameter("lawnmower_lane_spacing_m").value),
         )
         self._wp_idx = 0
-        self._pad_idx = 0
+        self._active_route: List[Tuple[float, float]] = []
+        self._route_goal: Optional[Tuple[float, float]] = None
 
+        # Runtime state
         self._state = MissionState.INIT
+        self._next_state_after_rearm = MissionState.TRANSIT_TO_PAD
         self._local_pos: Optional[VehicleLocalPosition] = None
         self._attitude: Optional[VehicleAttitude] = None
         self._status: Optional[VehicleStatus] = None
         self._pad_map: Dict[int, dict] = {}
         self._visible_pads: Dict[int, dict] = {}
+        self._pad_retry_counts: Dict[int, int] = {}
 
         self._offboard_counter = 0
-        self._prev_err_xy: Optional[Tuple[float, float]] = None
-        self._int_err_xy: Tuple[float, float] = (0.0, 0.0)
-        self._prev_d_xy: Tuple[float, float] = (0.0, 0.0)
-        self._vision_stamp_ns: int = 0
+        self._vision_stamp_ns = 0
         self._touchdown_hover_since_ns: Optional[int] = None
         self._pad_approach_start_ns: Optional[int] = None
         self._last_err_xy: Tuple[float, float] = (0.0, 0.0)
-        self._last_det_stamp_ns: Optional[int] = None
+        self._last_pad_ned: Optional[Tuple[float, float]] = None
         self._stable_since_ns: Optional[int] = None
         self._lost_since_ns: Optional[int] = None
         self._wait_until_ns: Optional[int] = None
-        self._last_vis_z: float = 99.0
-        self._last_horiz_err: float = 99.0
-        self._recovering_transit: bool = False
-        self._pos_carrot: Optional[List[float]] = None
+        self._last_vis_z = 99.0
+        self._last_horiz_err = 99.0
+        self._recovering_transit = False
 
+        # Telemetry & benchmark tracking
         self._mission_start_ns: Optional[int] = None
         self._pad_lock_times: Dict[int, float] = {}
-        self._vision_fps: float = 0.0
+        self._vision_fps = 0.0
         self._prev_vision_stamp_ns: Optional[int] = None
-        self._marker_loss_count: int = 0
-        self._was_marker_lost: bool = False
+        self._marker_loss_count = 0
+        self._was_marker_lost = False
         self._last_cmd_vel: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._prev_logged_state: Optional[MissionState] = None
 
@@ -173,42 +239,40 @@ class MissionStateMachine(Node):
         if self._bench_logger.enabled:
             self.get_logger().info(f"Benchmark logging enabled -> {self._bench_logger.run_dir}")
 
+        # ROS 2 pub/sub
         px4_qos = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1,
         )
-        self.create_subscription(
-            VehicleLocalPosition, "/fmu/out/vehicle_local_position", self._local_pos_cb, px4_qos
-        )
-        self.create_subscription(
-            VehicleAttitude, "/fmu/out/vehicle_attitude", self._attitude_cb, px4_qos
-        )
-        self.create_subscription(
-            VehicleStatus, "/fmu/out/vehicle_status", self._status_cb, px4_qos
-        )
-        self.create_subscription(
-            VehicleStatus, "/fmu/out/vehicle_status_v1", self._status_cb, px4_qos
-        )
+        self.create_subscription(VehicleLocalPosition, "/fmu/out/vehicle_local_position", self._local_pos_cb, px4_qos)
+        self.create_subscription(VehicleAttitude, "/fmu/out/vehicle_attitude", self._attitude_cb, px4_qos)
+        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", self._status_cb, px4_qos)
+        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status_v1", self._status_cb, px4_qos)
+        self.create_subscription(BatteryStatus, "/fmu/out/battery_status", self._battery_cb, px4_qos)
         self.create_subscription(String, "/landmark_map/pads", self._map_cb, 10)
         self.create_subscription(String, "/vision/detections", self._vision_cb, 10)
+        self.create_subscription(String, "/delivery/orders", self._orders_cb, 10)
 
-        self._offboard_pub = self.create_publisher(
-            OffboardControlMode, "/fmu/in/offboard_control_mode", px4_qos
-        )
-        self._setpoint_pub = self.create_publisher(
-            TrajectorySetpoint, "/fmu/in/trajectory_setpoint", px4_qos
-        )
+        self._offboard_pub = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", px4_qos)
+        self._setpoint_pub = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", px4_qos)
         self._cmd_pub = self.create_publisher(VehicleCommand, "/fmu/in/vehicle_command", px4_qos)
+        self._target_pad_pub = self.create_publisher(Int32, "/vision/target_pad_id", 10)
+        self._delivery_status_pub = self.create_publisher(String, "/delivery/status", 10)
 
         self._dt = 0.05  # 20 Hz control loop
         self.create_timer(self._dt, self._control_loop)
-        self.get_logger().info("mission_state_machine initialized.")
+        self.get_logger().info(
+            f"mission_state_machine initialized: {len(init_pads)} delivery orders "
+            f"(mode={self._delivery.delivery_mode}, opt={self._enable_route_opt}), "
+            f"{len(self._avoidance.obstacles)} obstacles."
+        )
 
     def _build_config_snapshot(self) -> dict:
         snapshot: dict = {
             "environment": "real" if self._manual_handoff or self._single_pad_mode else "sitl",
+            "obstacles_loaded": len(self._avoidance.obstacles),
         }
         params_path = str(self.get_parameter("params_file_path").value)
         if params_path and os.path.isfile(params_path):
@@ -222,26 +286,15 @@ class MissionStateMachine(Node):
                 self.get_logger().warn(f"Failed to read params_file_path {params_path}: {exc}")
 
         snapshot["mission_state_machine"] = {
-            "kp_xy": self._kp_xy,
-            "ki_xy": self._ki_xy,
-            "kd_xy": self._kd_xy,
-            "max_horiz_vel_mps": self._max_vel,
-            "descent_speed_far_mps": self._vz_far,
-            "descent_speed_near_mps": self._vz_near,
-            "align_tolerance_far_m": self._tol_far,
-            "align_tolerance_final_m": self._tol_final,
-            "touchdown_altitude_m": self._touchdown_alt,
-            "touchdown_timeout_sec": self._touchdown_timeout,
-            "stable_hold_sec": self._stable_hold,
-            "search_altitude_m": self._search_alt,
-            "transit_altitude_m": self._transit_alt,
-            "cruise_speed_mps": self._cruise_speed,
-            "climb_speed_mps": self._climb_speed,
-            "landing_mode": self._landing_mode,
-            "pad_transition_mode": self._transition_mode,
-            "single_pad_mode": self._single_pad_mode,
-            "manual_takeoff_handoff": self._manual_handoff,
-            "target_pad_sequence": self._pad_queue,
+            "kp_xy": self._pid_cfg.kp_xy,
+            "ki_xy": self._pid_cfg.ki_xy,
+            "kd_xy": self._pid_cfg.kd_xy,
+            "max_horiz_vel_mps": self._pid_cfg.max_horiz_vel_mps,
+            "delivery_mode": self._delivery.delivery_mode,
+            "return_to_home": self._return_to_home,
+            "enable_route_optimization": self._enable_route_opt,
+            "battery_min_remaining_pct": self._safety.cfg.battery_min_remaining_pct,
+            "target_pad_sequence": self._delivery.all_pad_ids(),
         }
         return snapshot
 
@@ -260,6 +313,29 @@ class MissionStateMachine(Node):
 
     def _status_cb(self, msg: VehicleStatus) -> None:
         self._status = msg
+
+    def _battery_cb(self, msg: BatteryStatus) -> None:
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        self._safety.update_battery(
+            remaining_fraction=float(msg.remaining),
+            voltage_v=float(msg.voltage_v),
+            now_s=now_s,
+            connected=bool(msg.connected),
+        )
+
+    def _orders_cb(self, msg: String) -> None:
+        """Accept dynamic delivery orders on /delivery/orders (JSON list or {'pads': [...]})."""
+        try:
+            parsed = json.loads(msg.data)
+            pads = parsed.get("pads", []) if isinstance(parsed, dict) else parsed
+            added = self._delivery.add_orders([int(p) for p in pads])
+            if added:
+                self.get_logger().info(f"Added dynamic delivery orders: {[o.pad_id for o in added]}")
+                if self._enable_route_opt and self._local_pos is not None:
+                    self._optimize_delivery_route()
+                self._publish_delivery_status()
+        except Exception as exc:
+            self.get_logger().warn(f"Invalid /delivery/orders payload: {exc}")
 
     def _map_cb(self, msg: String) -> None:
         data = json.loads(msg.data)
@@ -281,6 +357,33 @@ class MissionStateMachine(Node):
         self._prev_vision_stamp_ns = stamp_ns
         self._vision_stamp_ns = stamp_ns
         self._visible_pads = {int(d["pad_id"]): d for d in data.get("detections", [])}
+
+    def _publish_delivery_status(self) -> None:
+        payload = self._delivery.summary_dict()
+        payload["battery_pct"] = self._safety.remaining_pct
+        payload["battery_v"] = self._safety.voltage_v
+        msg = String()
+        msg.data = json.dumps(payload)
+        self._delivery_status_pub.publish(msg)
+
+    def _optimize_delivery_route(self) -> None:
+        if self._local_pos is None:
+            return
+        cur_xy = (float(self._local_pos.x), float(self._local_pos.y))
+        pad_positions = {
+            pid: (float(info["ned_x"]), float(info["ned_y"]))
+            for pid, info in self._pad_map.items()
+        }
+        seq, total_dist = self._delivery.optimize_route(
+            start_xy=cur_xy,
+            pad_positions=pad_positions,
+            planner=self._avoidance,
+            altitude_m=self._transit_alt,
+            return_to_home=self._return_to_home,
+        )
+        self.get_logger().info(
+            f"Optimized delivery route (A*+2opt): {seq} | est. total distance = {total_dist:.1f} m"
+        )
 
     def _body_to_ned_xy(self, xb: float, yb: float, zb: float) -> Tuple[float, float]:
         if self._attitude is not None:
@@ -320,54 +423,24 @@ class MissionStateMachine(Node):
         self._offboard_pub.publish(msg)
 
     def _publish_pos_setpoint(
-        self, x: float, y: float, z_ned: float, yaw: float = 0.0, smooth: bool = False
+        self,
+        x: float,
+        y: float,
+        z_ned: float,
+        yaw: float = 0.0,
+        smooth: bool = False,
+        apply_apf: bool = False,
     ) -> None:
         px, py, pz = float(x), float(y), float(z_ned)
         if smooth and self._local_pos is not None:
-            lx = float(self._local_pos.x)
-            ly = float(self._local_pos.y)
-            lz = float(self._local_pos.z)
-            if self._pos_carrot is None:
-                self._pos_carrot = [lx, ly, lz]
-            cx, cy, cz = self._pos_carrot
-
-            # Step vertical carrot at <= climb_speed_mps
-            dz = pz - cz
-            max_dz = self._climb_speed * self._dt
-            if abs(dz) <= max_dz:
-                cz = pz
-            else:
-                cz += math.copysign(max_dz, dz)
-
-            # Climb cleanly off ground before moving horizontally
-            if -lz < 0.8 and pz < -1.0:
-                cx, cy = lx, ly
-            else:
-                dx, dy = px - cx, py - cy
-                dist_xy = math.hypot(dx, dy)
-                max_dxy = self._cruise_speed * self._dt
-                if dist_xy <= max_dxy:
-                    cx, cy = px, py
-                elif dist_xy > 1e-6:
-                    scale = max_dxy / dist_xy
-                    cx += dx * scale
-                    cy += dy * scale
-
-            # Leash carrot to actual drone position so it never runs ahead while arming/lagging
-            leash_xy = max(0.8, 1.25 * self._cruise_speed)
-            lag_x, lag_y = cx - lx, cy - ly
-            lag_xy = math.hypot(lag_x, lag_y)
-            if lag_xy > leash_xy:
-                cx = lx + lag_x * (leash_xy / lag_xy)
-                cy = ly + lag_y * (leash_xy / lag_xy)
-            leash_z = max(0.6, 1.25 * self._climb_speed)
-            if abs(cz - lz) > leash_z:
-                cz = lz + math.copysign(leash_z, cz - lz)
-
-            self._pos_carrot = [cx, cy, cz]
-            px, py, pz = cx, cy, cz
+            cur = (float(self._local_pos.x), float(self._local_pos.y), float(self._local_pos.z))
+            px, py, pz = self._carrot.step(cur, (px, py, pz), self._dt)
+            if apply_apf:
+                px, py = self._avoidance.apply_apf_shield(
+                    (cur[0], cur[1]), (px, py), altitude_m=max(0.0, -cur[2])
+                )
         else:
-            self._pos_carrot = None
+            self._carrot.reset()
 
         msg = TrajectorySetpoint()
         msg.timestamp = self._now_us()
@@ -385,6 +458,33 @@ class MissionStateMachine(Node):
         msg.yaw = float(yaw)
         self._setpoint_pub.publish(msg)
 
+    def _clear_route(self) -> None:
+        self._active_route.clear()
+        self._route_goal = None
+
+    def _follow_safe_route_to(self, goal_x: float, goal_y: float, altitude_m: float) -> bool:
+        """Navigate along an A*+APF collision-free path to (goal_x, goal_y). Returns True on arrival."""
+        cur_xy = (float(self._local_pos.x), float(self._local_pos.y))
+        goal_xy = (float(goal_x), float(goal_y))
+
+        if (
+            self._route_goal is None
+            or math.hypot(self._route_goal[0] - goal_xy[0], self._route_goal[1] - goal_xy[1]) > 0.35
+            or not self._active_route
+        ):
+            self._active_route = self._avoidance.plan_path(cur_xy, goal_xy, altitude_m=altitude_m)
+            self._route_goal = goal_xy
+
+        wx, wy = self._active_route[0]
+        self._publish_pos_setpoint(wx, wy, -altitude_m, smooth=True, apply_apf=True)
+
+        if math.hypot(cur_xy[0] - wx, cur_xy[1] - wy) < self._wp_tol:
+            self._active_route.pop(0)
+            if not self._active_route:
+                self._route_goal = None
+                return True
+        return False
+
     def _arm_and_offboard(self) -> None:
         self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
         self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0)
@@ -393,20 +493,29 @@ class MissionStateMachine(Node):
         if self._landing_mode == "auto_land":
             self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_NAV_LAND, 0.0, 0.0)
         else:
-            # Force disarm (param2=21196) at 15-20 cm visual height
             self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0, 21196.0)
+
+    def _current_pad(self) -> int:
+        order = self._delivery.current_order()
+        return order.pad_id if order is not None else -1
+
+    def _notify_vision_target(self) -> None:
+        pid = self._current_pad()
+        if pid != -1:
+            msg = Int32()
+            msg.data = int(pid)
+            self._target_pad_pub.publish(msg)
 
     def _control_loop(self) -> None:
         if self._local_pos is None or not (self._local_pos.xy_valid and self._local_pos.z_valid):
             return
-
         if self._mission_start_ns is None:
             self._mission_start_ns = self.get_clock().now().nanoseconds
 
         use_vel = self._state == MissionState.VISUAL_APPROACH
         self._publish_offboard_mode(velocity_mode=use_vel)
         if use_vel:
-            self._pos_carrot = None
+            self._carrot.reset()
         else:
             self._last_cmd_vel = (0.0, 0.0, 0.0)
 
@@ -418,13 +527,11 @@ class MissionStateMachine(Node):
             return
         now_ns = self.get_clock().now().nanoseconds
         t_sec = (now_ns - self._mission_start_ns) / 1e9
-        target_pad_id = self._current_pad() if self._pad_idx < len(self._pad_queue) else -1
+        target_pad_id = self._current_pad()
         det = self._visible_pads.get(target_pad_id) if target_pad_id != -1 else None
 
         if det is not None:
-            err_x, err_y = self._body_to_ned_xy(
-                float(det["x_body"]), float(det["y_body"]), float(det["z_body"])
-            )
+            err_x, err_y = self._body_to_ned_xy(float(det["x_body"]), float(det["y_body"]), float(det["z_body"]))
             err_xy = math.hypot(err_x, err_y)
             marker_scale = str(det.get("scale", "none"))
             marker_detected = True
@@ -456,11 +563,64 @@ class MissionStateMachine(Node):
                 self._bench_logger.write_summaries(mission_status="COMPLETE")
             self._prev_logged_state = self._state
 
-    def _step_state_machine(self) -> None:
+    def _start_next_delivery(self, wait_rearm_first: bool = False) -> None:
+        """Select next pending order, run battery safety check, and transition state."""
+        self._reset_approach_state()
+        self._clear_route()
+        self._pad_approach_start_ns = None
+        self._last_err_xy = (0.0, 0.0)
+        self._marker_loss_count = 0
+        self._recovering_transit = False
 
+        order = self._delivery.start_next_order()
+        if order is None:
+            self._publish_delivery_status()
+            if self._return_to_home:
+                if wait_rearm_first and self._transition_mode == "disarm_rearm":
+                    self._schedule_rearm(MissionState.RETURN_HOME)
+                else:
+                    self._state = MissionState.RETURN_HOME
+                    self.get_logger().info("All deliveries done -> RETURN_HOME (0, 0)")
+            else:
+                self._state = MissionState.MISSION_COMPLETE
+                self.get_logger().info("State -> MISSION_COMPLETE (All orders processed)")
+            return
+
+        # Pre-leg battery safety check
+        pad_info = self._pad_map.get(order.pad_id)
+        if pad_info is not None and self._local_pos is not None:
+            cur_xy = (float(self._local_pos.x), float(self._local_pos.y))
+            pad_xy = (float(pad_info["ned_x"]), float(pad_info["ned_y"]))
+            verdict = self._safety.check_battery_for_leg(cur_xy, pad_xy, self._delivery.home_ned)
+            if not verdict.safe and verdict.action == "RTL":
+                aborted = self._delivery.abort_all_pending(verdict.reason)
+                self._publish_delivery_status()
+                self.get_logger().warn(
+                    f"Battery safety triggered ({verdict.reason}) -> aborted {aborted} orders -> RETURN_HOME"
+                )
+                if wait_rearm_first and self._transition_mode == "disarm_rearm":
+                    self._schedule_rearm(MissionState.RETURN_HOME)
+                else:
+                    self._state = MissionState.RETURN_HOME
+                return
+
+        self._publish_delivery_status()
+        self._notify_vision_target()
+        if wait_rearm_first and self._transition_mode == "disarm_rearm":
+            self._schedule_rearm(MissionState.TRANSIT_TO_PAD)
+        else:
+            self._state = MissionState.TRANSIT_TO_PAD
+            self.get_logger().info(f"State -> TRANSIT_TO_PAD ({order.order_id} -> Pad {order.pad_id})")
+
+    def _schedule_rearm(self, next_state: MissionState) -> None:
+        self._next_state_after_rearm = next_state
+        self._wait_until_ns = self.get_clock().now().nanoseconds + int(self._rearm_wait * 1e9)
+        self._state = MissionState.WAIT_REARM
+        self.get_logger().info(f"State -> WAIT_REARM (next: {next_state.name})")
+
+    def _step_state_machine(self) -> None:
         if self._state == MissionState.INIT:
             if self._manual_handoff:
-                # Stream current-position hold setpoints so pilot can switch to Offboard in-flight
                 self._publish_pos_setpoint(self._local_pos.x, self._local_pos.y, self._local_pos.z)
                 is_offboard = (
                     self._status is not None
@@ -469,17 +629,14 @@ class MissionStateMachine(Node):
                 )
                 if is_offboard:
                     if self._single_pad_mode:
-                        self._state = MissionState.TRANSIT_TO_PAD
-                        self.get_logger().info(
-                            f"Pilot Offboard handoff -> TRANSIT_TO_PAD (Pad {self._current_pad()})"
-                        )
+                        self._start_next_delivery(wait_rearm_first=False)
                     else:
                         self._state = MissionState.GRID_SEARCH
-                        self.get_logger().info("Pilot Offboard handoff -> GRID_SEARCH (Lawnmower)")
+                        self.get_logger().info("Pilot Offboard handoff -> GRID_SEARCH")
             else:
                 self._publish_pos_setpoint(self._local_pos.x, self._local_pos.y, -self._search_alt)
                 self._offboard_counter += 1
-                if self._offboard_counter >= 30:  # 1.5s warm-up
+                if self._offboard_counter >= 30:
                     self._arm_and_offboard()
                     self._state = MissionState.ARM_AND_TAKEOFF
                     self.get_logger().info("State -> ARM_AND_TAKEOFF")
@@ -487,69 +644,65 @@ class MissionStateMachine(Node):
         elif self._state == MissionState.ARM_AND_TAKEOFF:
             self._publish_pos_setpoint(0.0, 0.0, -self._search_alt, smooth=True)
             if abs(self._local_pos.z + self._search_alt) < 0.35:
+                self._clear_route()
                 self._state = MissionState.GRID_SEARCH
-                self.get_logger().info("State -> GRID_SEARCH (Lawnmower)")
+                self.get_logger().info("State -> GRID_SEARCH (Obstacle-Safe Lawnmower)")
 
         elif self._state == MissionState.GRID_SEARCH:
-            all_locked = all(
-                self._pad_map.get(pid, {}).get("locked", False) for pid in self._pad_queue
-            )
+            target_ids = self._delivery.all_pad_ids()
+            all_locked = all(self._pad_map.get(pid, {}).get("locked", False) for pid in target_ids)
             if all_locked or self._wp_idx >= len(self._waypoints):
-                self._state = MissionState.TRANSIT_TO_PAD
-                self.get_logger().info(f"State -> TRANSIT_TO_PAD (Pad {self._current_pad()})")
+                self._clear_route()
+                if self._enable_route_opt:
+                    self._optimize_delivery_route()
+                self._start_next_delivery(wait_rearm_first=False)
                 return
 
             wx, wy = self._waypoints[self._wp_idx]
-            self._publish_pos_setpoint(wx, wy, -self._search_alt, smooth=True)
-            if math.hypot(self._local_pos.x - wx, self._local_pos.y - wy) < self._wp_tol:
+            if self._follow_safe_route_to(wx, wy, self._search_alt):
                 self._wp_idx += 1
 
         elif self._state == MissionState.TRANSIT_TO_PAD:
             pad_id = self._current_pad()
-            if self._recovering_transit:
-                if -float(self._local_pos.z) >= min(self._transit_alt - 0.5, 1.8):
-                    self._recovering_transit = False
+            if pad_id == -1:
+                self._start_next_delivery(wait_rearm_first=False)
+                return
+
+            if self._recovering_transit and -float(self._local_pos.z) >= min(self._transit_alt - 0.5, 1.8):
+                self._recovering_transit = False
+
             if not self._recovering_transit and pad_id in self._visible_pads:
                 det = self._visible_pads[pad_id]
                 vis_err = math.hypot(float(det["x_body"]), float(det["y_body"]))
                 speed_xy = math.hypot(float(self._local_pos.vx), float(self._local_pos.vy))
                 if vis_err < 0.85 and speed_xy < 0.65:
-                    self._stable_since_ns = None
-                    self._lost_since_ns = None
-                    self._was_marker_lost = False
-                    self._prev_err_xy = None
-                    self._int_err_xy = (0.0, 0.0)
-                    self._prev_d_xy = (0.0, 0.0)
-                    self._last_det_stamp_ns = None
-                    self._last_vis_z = 99.0
-                    self._last_horiz_err = 99.0
+                    self._reset_approach_state()
+                    self._clear_route()
+                    self._delivery.mark_dropping()
+                    self._publish_delivery_status()
                     self._state = MissionState.VISUAL_APPROACH
                     self.get_logger().info(f"State -> VISUAL_APPROACH (Pad {pad_id})")
                     return
 
-                # Center smoothly over the visible pad using position setpoint before handoff
                 yaw = float(self._local_pos.heading)
-                dx_n, dy_e = self._body_to_ned_xy(
-                    float(det["x_body"]), float(det["y_body"]), float(det["z_body"])
-                )
+                dx_n, dy_e = self._body_to_ned_xy(float(det["x_body"]), float(det["y_body"]), float(det["z_body"]))
                 tx = float(self._local_pos.x) + dx_n
                 ty = float(self._local_pos.y) + dy_e
-                self._publish_pos_setpoint(tx, ty, -self._transit_alt, yaw, smooth=True)
+                self._publish_pos_setpoint(tx, ty, -self._transit_alt, yaw, smooth=True, apply_apf=True)
                 return
 
             pad_info = self._pad_map.get(pad_id)
             if pad_info is None:
                 if self._single_pad_mode:
-                    # Wait in hover for single pad to enter camera FOV
                     hold_z = self._local_pos.z if self._manual_handoff else -self._transit_alt
                     self._publish_pos_setpoint(self._local_pos.x, self._local_pos.y, hold_z)
                     return
-                self.get_logger().warn(f"Pad {pad_id} not mapped; skipping.")
-                self._advance_pad()
+                self.get_logger().warn(f"Pad {pad_id} not mapped -> ABORTED")
+                self._delivery.mark_aborted("pad_not_mapped")
+                self._start_next_delivery(wait_rearm_first=False)
                 return
 
-            tx, ty = float(pad_info["ned_x"]), float(pad_info["ned_y"])
-            self._publish_pos_setpoint(tx, ty, -self._transit_alt, smooth=True)
+            self._follow_safe_route_to(float(pad_info["ned_x"]), float(pad_info["ned_y"]), self._transit_alt)
 
         elif self._state == MissionState.VISUAL_APPROACH:
             self._handle_visual_approach()
@@ -558,55 +711,55 @@ class MissionStateMachine(Node):
             self._publish_pos_setpoint(self._local_pos.x, self._local_pos.y, -self._transit_alt)
             if self._wait_until_ns is not None and self.get_clock().now().nanoseconds >= self._wait_until_ns:
                 self._arm_and_offboard()
-                self._state = MissionState.TRANSIT_TO_PAD
-                self.get_logger().info(f"Re-armed -> TRANSIT_TO_PAD (Pad {self._current_pad()})")
+                self._clear_route()
+                self._state = self._next_state_after_rearm
+                self._notify_vision_target()
+                self.get_logger().info(f"Re-armed -> {self._state.name}")
+
+        elif self._state == MissionState.RETURN_HOME:
+            hx, hy = self._delivery.home_ned
+            if self._follow_safe_route_to(hx, hy, self._transit_alt):
+                self._trigger_landing()
+                if self._delivery.delivery_mode == "hub_and_spoke" and self._delivery.pending_orders():
+                    self.get_logger().info("Returned to Home Depot -> picking up next order")
+                    self._start_next_delivery(wait_rearm_first=True)
+                else:
+                    self._state = MissionState.MISSION_COMPLETE
+                    self._publish_delivery_status()
+                    self.get_logger().info("State -> MISSION_COMPLETE (Returned Home safely)")
 
         elif self._state == MissionState.MISSION_COMPLETE:
             self._publish_pos_setpoint(self._local_pos.x, self._local_pos.y, self._local_pos.z)
 
-    def _current_pad(self) -> int:
-        return self._pad_queue[self._pad_idx]
-
-    def _advance_pad(self) -> None:
-        self._pad_idx += 1
-        self._prev_err_xy = None
-        self._int_err_xy = (0.0, 0.0)
-        self._prev_d_xy = (0.0, 0.0)
-        self._last_det_stamp_ns = None
+    def _reset_approach_state(self) -> None:
+        self._pid.reset()
         self._stable_since_ns = None
         self._lost_since_ns = None
         self._touchdown_hover_since_ns = None
-        self._pad_approach_start_ns = None
-        self._last_err_xy = (0.0, 0.0)
-        self._marker_loss_count = 0
         self._was_marker_lost = False
-        self._recovering_transit = False
-        if self._pad_idx >= len(self._pad_queue):
-            self._state = MissionState.MISSION_COMPLETE
-            self.get_logger().info("State -> MISSION_COMPLETE (All pads visited)")
-        elif self._transition_mode == "disarm_rearm":
-            self._wait_until_ns = self.get_clock().now().nanoseconds + int(self._rearm_wait * 1e9)
-            self._state = MissionState.WAIT_REARM
-            self.get_logger().info("State -> WAIT_REARM")
+        self._last_vis_z = 99.0
+        self._last_horiz_err = 99.0
+
+    def _complete_current_delivery(self, err_xy: float) -> None:
+        self._delivery.mark_delivered(err_xy)
+        self._publish_delivery_status()
+        if self._delivery.delivery_mode == "hub_and_spoke" and self._delivery.pending_orders():
+            self._reset_approach_state()
+            self._clear_route()
+            if self._transition_mode == "disarm_rearm":
+                self._schedule_rearm(MissionState.RETURN_HOME)
+            else:
+                self._state = MissionState.RETURN_HOME
         else:
-            self._state = MissionState.TRANSIT_TO_PAD
-            self.get_logger().info(f"State -> TRANSIT_TO_PAD (Pad {self._current_pad()})")
+            self._start_next_delivery(wait_rearm_first=True)
 
     def _log_benchmark(
         self, pad_id: int, err_x: float, err_y: float, err_xy: float, z_final: float, reason: str
     ) -> None:
         now_ns = self.get_clock().now().nanoseconds
-        dur_s = (
-            (now_ns - self._pad_approach_start_ns) / 1e9
-            if self._pad_approach_start_ns is not None
-            else 0.0
-        )
-        if reason == "touchdown_timeout":
-            final_trigger = "timeout"
-            status = "FAIL"
-        else:
-            final_trigger = self._landing_mode
-            status = "SUCCESS"
+        dur_s = (now_ns - self._pad_approach_start_ns) / 1e9 if self._pad_approach_start_ns else 0.0
+        final_trigger = "timeout" if reason == "touchdown_timeout" else self._landing_mode
+        status = "FAIL" if reason in ("touchdown_timeout", "unsafe_pad") else "SUCCESS"
 
         self._bench_logger.record_pad_summary(
             pad_id=pad_id,
@@ -625,10 +778,6 @@ class MissionStateMachine(Node):
         if not self._benchmark_csv:
             return
         try:
-            import csv
-            import os
-            from datetime import datetime
-
             os.makedirs(os.path.dirname(self._benchmark_csv), exist_ok=True)
             file_exists = os.path.isfile(self._benchmark_csv)
             with open(self._benchmark_csv, "a", newline="", encoding="utf-8") as f:
@@ -658,168 +807,117 @@ class MissionStateMachine(Node):
         now_ns = self.get_clock().now().nanoseconds
         if self._pad_approach_start_ns is None:
             self._pad_approach_start_ns = now_ns
+
         if det is None:
-            if not self._was_marker_lost:
-                self._marker_loss_count += 1
-                self._was_marker_lost = True
-            loss_timeout_ns = int(0.5 * 1e9) if self._last_vis_z <= 0.60 else int(1.5 * 1e9)
-            if self._lost_since_ns is None:
-                self._lost_since_ns = now_ns
-            elif (now_ns - self._lost_since_ns) >= loss_timeout_ns:
-                self._lost_since_ns = None
-                self._was_marker_lost = False
-                self._stable_since_ns = None
-                if self._last_vis_z <= 0.90 and self._last_horiz_err <= max(self._tol_final * 1.25, 0.05):
-                    self.get_logger().info(
-                        f"Final handoff Pad {pad_id} (last z={self._last_vis_z:.2f}m, err={self._last_horiz_err:.3f}m)"
-                    )
-                    self._log_benchmark(
-                        pad_id,
-                        self._last_err_xy[0],
-                        self._last_err_xy[1],
-                        self._last_horiz_err,
-                        self._last_vis_z,
-                        "final_handoff",
-                    )
-                    self._trigger_landing()
-                    self._advance_pad()
-                    return
-                if not hasattr(self, "_pad_retry_counts"):
-                    self._pad_retry_counts = {}
-                retries = self._pad_retry_counts.get(pad_id, 0) + 1
-                self._pad_retry_counts[pad_id] = retries
-                if retries >= 3:
-                    self.get_logger().warn(
-                        f"Pad {pad_id} occluded/lost {retries} times -> SKIPPED, advancing to next pad"
-                    )
-                    self._advance_pad()
-                    return
-                self._recovering_transit = True
-                self._state = MissionState.TRANSIT_TO_PAD
-                self.get_logger().warn(f"Lost Pad {pad_id} >1.5s ({retries}/3) -> TRANSIT_TO_PAD")
-                return
-            # Brief occlusion fallback: hold position (or blind descent to last pad center)
-            if self._blind_descent_on_loss and self._last_pad_ned is not None and self._last_vis_z <= 1.8:
-                err_n = self._last_pad_ned[0] - float(self._local_pos.x)
-                err_e = self._last_pad_ned[1] - float(self._local_pos.y)
-                horiz_err = math.hypot(err_n, err_e)
-                z_est = max(0.0, -float(self._local_pos.z))
-                if z_est <= self._touchdown_alt:
-                    self.get_logger().info(
-                        f"Blind touchdown Pad {pad_id} (z_est={z_est:.2f}m, err={horiz_err:.3f}m)"
-                    )
-                    self._log_benchmark(pad_id, err_n, err_e, horiz_err, z_est, "blind_touchdown")
-                    self._trigger_landing()
-                    self._advance_pad()
-                    return
-                vx = max(-self._max_vel, min(self._max_vel, self._kp_xy * err_n))
-                vy = max(-self._max_vel, min(self._max_vel, self._kp_xy * err_e))
-                self._publish_vel_setpoint(vx, vy, self._vz_near, self._local_pos.heading)
-                return
-            self._publish_vel_setpoint(0.0, 0.0, 0.0, self._local_pos.heading)
+            self._handle_marker_loss(pad_id, now_ns)
             return
 
         self._lost_since_ns = None
         self._was_marker_lost = False
 
-        xb = float(det["x_body"])
-        yb = float(det["y_body"])
-        z_vis = float(det["z_body"])
-
+        xb, yb, z_vis = float(det["x_body"]), float(det["y_body"]), float(det["z_body"])
         yaw = float(self._local_pos.heading)
         err_n, err_e = self._body_to_ned_xy(xb, yb, z_vis)
         horiz_err = math.hypot(err_n, err_e)
+
         self._last_vis_z = z_vis
         self._last_horiz_err = horiz_err
         self._last_err_xy = (err_n, err_e)
         self._last_pad_ned = (float(self._local_pos.x) + err_n, float(self._local_pos.y) + err_e)
 
-        # Update derivative only on fresh vision frames to avoid zero/spike artifacts
-        if self._vision_stamp_ns != self._last_det_stamp_ns:
-            if self._prev_err_xy is None or self._last_det_stamp_ns is None:
-                d_n, d_e = 0.0, 0.0
-            else:
-                dt_vis = max(0.02, min(0.25, (self._vision_stamp_ns - self._last_det_stamp_ns) / 1e9))
-                raw_dn = max(-1.5, min(1.5, (err_n - self._prev_err_xy[0]) / dt_vis))
-                raw_de = max(-1.5, min(1.5, (err_e - self._prev_err_xy[1]) / dt_vis))
-                d_n = 0.5 * raw_dn + 0.5 * self._prev_d_xy[0]
-                d_e = 0.5 * raw_de + 0.5 * self._prev_d_xy[1]
-            self._prev_err_xy = (err_n, err_e)
-            self._prev_d_xy = (d_n, d_e)
-            self._last_det_stamp_ns = self._vision_stamp_ns
-        else:
-            d_n = 0.8 * self._prev_d_xy[0]
-            d_e = 0.8 * self._prev_d_xy[1]
-            self._prev_d_xy = (d_n, d_e)
-
-        # Integral term with anti-windup active during low-altitude alignment
-        if z_vis <= 1.8 and horiz_err <= 0.5 and self._ki_xy > 0.0:
-            max_i = 0.15 / self._ki_xy
-            int_n = max(-max_i, min(max_i, self._int_err_xy[0] + err_n * self._dt))
-            int_e = max(-max_i, min(max_i, self._int_err_xy[1] + err_e * self._dt))
-            self._int_err_xy = (int_n, int_e)
-        else:
-            self._int_err_xy = (0.0, 0.0)
-
-        vx = max(
-            -self._max_vel,
-            min(self._max_vel, self._kp_xy * err_n + self._ki_xy * self._int_err_xy[0] + self._kd_xy * d_n),
-        )
-        vy = max(
-            -self._max_vel,
-            min(self._max_vel, self._kp_xy * err_e + self._ki_xy * self._int_err_xy[1] + self._kd_xy * d_e),
-        )
-
-        # Smooth continuous descent scaling (eliminates stop-and-go braking during landing):
-        # - Base descent rate ramps smoothly from vz_near (touchdown_alt) to vz_far (2.0 m)
-        # - Alignment error tapers vz softly instead of hard-clamping to 0 on small jitter
-        if z_vis <= self._touchdown_alt:
-            vz = 0.0
-            if self._touchdown_hover_since_ns is None:
-                self._touchdown_hover_since_ns = now_ns
-        else:
-            self._touchdown_hover_since_ns = None
-            z_span = max(0.3, 2.0 - self._touchdown_alt)
-            alt_ratio = max(0.0, min(1.0, (z_vis - self._touchdown_alt) / z_span))
-            vz_base = self._vz_near + alt_ratio * (self._vz_far - self._vz_near)
-
-            align_tol = max(self._tol_final * 3.0, min(self._tol_far, 0.22 * z_vis))
-            if horiz_err <= 0.6 * align_tol:
-                align_scale = 1.0
-            elif horiz_err >= 1.6 * align_tol:
-                align_scale = 0.0
-            else:
-                align_scale = (1.6 * align_tol - horiz_err) / align_tol
-            vz = vz_base * align_scale
-
+        vx, vy, vz = self._pid.compute_velocity(err_n, err_e, z_vis, self._dt, self._vision_stamp_ns)
         self._publish_vel_setpoint(vx, vy, vz, yaw)
 
-        now_ns = self.get_clock().now().nanoseconds
-        if z_vis <= self._touchdown_alt:
-            if horiz_err <= self._tol_final:
+        if z_vis <= self._pid_cfg.touchdown_altitude_m:
+            if self._touchdown_hover_since_ns is None:
+                self._touchdown_hover_since_ns = now_ns
+
+            # Pre-touchdown landing zone safety verification (clearance, tilt, lateral drift)
+            att_q = tuple(float(v) for v in self._attitude.q) if self._attitude is not None else None
+            vel_xy = (float(self._local_pos.vx), float(self._local_pos.vy))
+            zone_check = self._safety.check_landing_zone(
+                pad_ned_xy=self._last_pad_ned,
+                obstacle_planner=self._avoidance,
+                attitude_q=att_q,
+                vel_xy=vel_xy,
+            )
+            if zone_check.action == "ABORT_PAD":
+                self.get_logger().warn(f"Unsafe landing zone Pad {pad_id} ({zone_check.reason}) -> ABORTED")
+                self._log_benchmark(pad_id, err_n, err_e, horiz_err, z_vis, "unsafe_pad")
+                self._delivery.mark_aborted(zone_check.reason)
+                self._start_next_delivery(wait_rearm_first=False)
+                return
+
+            if horiz_err <= self._pid_cfg.align_tolerance_final_m and zone_check.safe:
                 if self._stable_since_ns is None:
                     self._stable_since_ns = now_ns
                 elif (now_ns - self._stable_since_ns) >= int(self._stable_hold * 1e9):
-                    self.get_logger().info(
-                        f"Touchdown Pad {pad_id} (z={z_vis:.2f}m, err={horiz_err:.3f}m)"
-                    )
+                    self.get_logger().info(f"Delivered & Touchdown Pad {pad_id} (z={z_vis:.2f}m, err={horiz_err:.3f}m)")
                     self._log_benchmark(pad_id, err_n, err_e, horiz_err, z_vis, "touchdown_gated")
                     self._trigger_landing()
-                    self._advance_pad()
+                    self._complete_current_delivery(horiz_err)
             else:
                 self._stable_since_ns = None
-                if (
-                    self._touchdown_hover_since_ns is not None
-                    and (now_ns - self._touchdown_hover_since_ns) >= int(self._touchdown_timeout * 1e9)
-                ):
-                    self.get_logger().warn(
-                        f"Touchdown timeout Pad {pad_id} (z={z_vis:.2f}m, err={horiz_err:.3f}m) -> auto_land"
-                    )
+                if (now_ns - self._touchdown_hover_since_ns) >= int(self._touchdown_timeout * 1e9):
+                    self.get_logger().warn(f"Touchdown timeout Pad {pad_id} (err={horiz_err:.3f}m) -> land")
                     self._log_benchmark(pad_id, err_n, err_e, horiz_err, z_vis, "touchdown_timeout")
                     self._trigger_landing()
-                    self._advance_pad()
+                    self._complete_current_delivery(horiz_err)
         else:
+            self._touchdown_hover_since_ns = None
             self._stable_since_ns = None
+
+    def _handle_marker_loss(self, pad_id: int, now_ns: int) -> None:
+        if not self._was_marker_lost:
+            self._marker_loss_count += 1
+            self._was_marker_lost = True
+        loss_timeout_ns = int(0.5 * 1e9) if self._last_vis_z <= 0.60 else int(1.5 * 1e9)
+        if self._lost_since_ns is None:
+            self._lost_since_ns = now_ns
+        elif (now_ns - self._lost_since_ns) >= loss_timeout_ns:
+            self._lost_since_ns = None
+            self._was_marker_lost = False
+            self._stable_since_ns = None
+            if self._last_vis_z <= 0.90 and self._last_horiz_err <= max(self._pid_cfg.align_tolerance_final_m * 1.25, 0.05):
+                self.get_logger().info(
+                    f"Final handoff Pad {pad_id} (last z={self._last_vis_z:.2f}m, err={self._last_horiz_err:.3f}m)"
+                )
+                self._log_benchmark(
+                    pad_id, self._last_err_xy[0], self._last_err_xy[1], self._last_horiz_err, self._last_vis_z, "final_handoff"
+                )
+                self._trigger_landing()
+                self._complete_current_delivery(self._last_horiz_err)
+                return
+            retries = self._pad_retry_counts.get(pad_id, 0) + 1
+            self._pad_retry_counts[pad_id] = retries
+            if retries >= 3:
+                self.get_logger().warn(f"Pad {pad_id} occluded/lost {retries} times -> ABORTED")
+                self._delivery.mark_aborted("marker_occluded")
+                self._start_next_delivery(wait_rearm_first=False)
+                return
+            self._recovering_transit = True
+            self._clear_route()
+            self._state = MissionState.TRANSIT_TO_PAD
+            self.get_logger().warn(f"Lost Pad {pad_id} >1.5s ({retries}/3) -> TRANSIT_TO_PAD")
+            return
+
+        if self._blind_descent_on_loss and self._last_pad_ned is not None and self._last_vis_z <= 1.8:
+            err_n = self._last_pad_ned[0] - float(self._local_pos.x)
+            err_e = self._last_pad_ned[1] - float(self._local_pos.y)
+            horiz_err = math.hypot(err_n, err_e)
+            z_est = max(0.0, -float(self._local_pos.z))
+            if z_est <= self._pid_cfg.touchdown_altitude_m:
+                self._log_benchmark(pad_id, err_n, err_e, horiz_err, z_est, "blind_touchdown")
+                self._trigger_landing()
+                self._complete_current_delivery(horiz_err)
+                return
+            mv = self._pid_cfg.max_horiz_vel_mps
+            vx = max(-mv, min(mv, self._pid_cfg.kp_xy * err_n))
+            vy = max(-mv, min(mv, self._pid_cfg.kp_xy * err_e))
+            self._publish_vel_setpoint(vx, vy, self._pid_cfg.descent_speed_near_mps, self._local_pos.heading)
+            return
+
+        self._publish_vel_setpoint(0.0, 0.0, 0.0, self._local_pos.heading)
 
 
 def main(args: Optional[list] = None) -> None:

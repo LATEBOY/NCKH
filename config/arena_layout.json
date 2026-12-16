@@ -1,0 +1,128 @@
+{
+  "seed": 128602,
+  "arena_size_m": 14.0,
+  "num_pads": 8,
+  "num_obstacles": 6,
+  "pads": [
+    {
+      "pad_id": 1,
+      "small_id": 11,
+      "enu_x": 3.49,
+      "enu_y": 6.74,
+      "ned_x": 6.74,
+      "ned_y": 3.49
+    },
+    {
+      "pad_id": 2,
+      "small_id": 12,
+      "enu_x": 6.88,
+      "enu_y": 6.15,
+      "ned_x": 6.15,
+      "ned_y": 6.88
+    },
+    {
+      "pad_id": 3,
+      "small_id": 13,
+      "enu_x": 6.96,
+      "enu_y": 9.52,
+      "ned_x": 9.52,
+      "ned_y": 6.96
+    },
+    {
+      "pad_id": 4,
+      "small_id": 14,
+      "enu_x": 10.82,
+      "enu_y": 5.43,
+      "ned_x": 5.43,
+      "ned_y": 10.82
+    },
+    {
+      "pad_id": 5,
+      "small_id": 15,
+      "enu_x": 6.67,
+      "enu_y": 2.98,
+      "ned_x": 2.98,
+      "ned_y": 6.67
+    },
+    {
+      "pad_id": 6,
+      "small_id": 16,
+      "enu_x": 10.96,
+      "enu_y": 8.41,
+      "ned_x": 8.41,
+      "ned_y": 10.96
+    },
+    {
+      "pad_id": 7,
+      "small_id": 17,
+      "enu_x": 2.53,
+      "enu_y": 9.36,
+      "ned_x": 9.36,
+      "ned_y": 2.53
+    },
+    {
+      "pad_id": 8,
+      "small_id": 18,
+      "enu_x": 10.81,
+      "enu_y": 11.79,
+      "ned_x": 11.79,
+      "ned_y": 10.81
+    }
+  ],
+  "obstacles": [
+    {
+      "name": "obstacle_pillar_1",
+      "enu_x": 8.95,
+      "enu_y": 3.69,
+      "ned_x": 3.69,
+      "ned_y": 8.95,
+      "radius_m": 0.49,
+      "height_m": 5.22
+    },
+    {
+      "name": "obstacle_pillar_2",
+      "enu_x": 5.27,
+      "enu_y": 11.88,
+      "ned_x": 11.88,
+      "ned_y": 5.27,
+      "radius_m": 0.58,
+      "height_m": 4.91
+    },
+    {
+      "name": "obstacle_pillar_3",
+      "enu_x": 11.69,
+      "enu_y": 1.94,
+      "ned_x": 1.94,
+      "ned_y": 11.69,
+      "radius_m": 0.6,
+      "height_m": 4.99
+    },
+    {
+      "name": "obstacle_pillar_4",
+      "enu_x": 2.8,
+      "enu_y": 1.82,
+      "ned_x": 1.82,
+      "ned_y": 2.8,
+      "radius_m": 0.62,
+      "height_m": 5.41
+    },
+    {
+      "name": "obstacle_pillar_5",
+      "enu_x": 4.9,
+      "enu_y": 4.63,
+      "ned_x": 4.63,
+      "ned_y": 4.9,
+      "radius_m": 0.64,
+      "height_m": 5.04
+    },
+    {
+      "name": "obstacle_pillar_6",
+      "enu_x": 8.84,
+      "enu_y": 8.08,
+      "ned_x": 8.08,
+      "ned_y": 8.84,
+      "radius_m": 0.48,
+      "height_m": 5.18
+    }
+  ]
+}
