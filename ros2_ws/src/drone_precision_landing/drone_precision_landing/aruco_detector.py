@@ -101,12 +101,22 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
             if hasattr(cv2.aruco, "DetectorParameters_create")
             else cv2.aruco.DetectorParameters()
         )
-        params.adaptiveThreshWinSizeMin = 3
-        params.adaptiveThreshWinSizeMax = 23
+        # Span small high-altitude markers through thick low-altitude borders without
+        # triggering noisy 3x3 contour explosions on sensor noise.
+        params.adaptiveThreshWinSizeMin = 7
+        params.adaptiveThreshWinSizeMax = 47
         params.adaptiveThreshWinSizeStep = 10
         params.minMarkerPerimeterRate = 0.02
+        # Tolerate mild corner rounding / bit smearing under wind tilt, blur, and noise.
+        params.polygonalApproxAccuracyRate = 0.05
+        params.minCornerDistanceRate = 0.03
+        params.perspectiveRemovePixelPerCell = 8
+        params.perspectiveRemoveIgnoredMarginPerCell = 0.18
+        params.maxErroneousBitsInBorderRate = 0.45
+        params.errorCorrectionRate = 0.7
         if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
             params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+            params.cornerRefinementMinAccuracy = 0.05
         return params
 
     def _detect_raw(self, gray: np.ndarray) -> Tuple[List[np.ndarray], Optional[np.ndarray]]:
@@ -118,65 +128,105 @@ class OpenCVRArUcoDetector(BaseMarkerDetector):
             )
         return list(corners), ids
 
+    def _detect_mapped(
+        self,
+        gray: np.ndarray,
+        scale_divisor: float = 1.0,
+    ) -> Dict[int, Tuple[np.ndarray, int]]:
+        raw_corners, raw_ids = self._detect_raw(gray)
+        mapped: Dict[int, Tuple[np.ndarray, int]] = {}
+        if raw_ids is not None:
+            for c, mid in zip(raw_corners, raw_ids.flatten()):
+                mid_int = int(mid)
+                if mid_int in self._marker_map and mid_int not in mapped:
+                    pts = c / scale_divisor if scale_divisor != 1.0 else c
+                    mapped[mid_int] = (pts, mid_int)
+        return mapped
+
+    @staticmethod
+    def _solve_marker_pnp(
+        obj_pts: np.ndarray,
+        img_pts: np.ndarray,
+        camera_matrix: np.ndarray,
+        dist_coeffs: np.ndarray,
+    ) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+        flags_to_try = [cv2.SOLVEPNP_ITERATIVE]
+        if hasattr(cv2, "SOLVEPNP_IPPE_SQUARE"):
+            flags_to_try.insert(0, cv2.SOLVEPNP_IPPE_SQUARE)
+        for flag in flags_to_try:
+            ok, rvec, tvec = cv2.solvePnP(
+                obj_pts, img_pts, camera_matrix, dist_coeffs, flags=flag
+            )
+            if (
+                ok
+                and np.all(np.isfinite(rvec))
+                and np.all(np.isfinite(tvec))
+                and 0.05 < float(tvec[2, 0]) < 25.0
+            ):
+                return True, rvec, tvec
+        return False, None, None
+
     def detect(
         self,
         bgr_image: np.ndarray,
         camera_matrix: np.ndarray,
         dist_coeffs: np.ndarray,
     ) -> List[MarkerDetection]:
-        gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
-        if self._clahe is not None:
-            gray = self._clahe.apply(gray)
+        raw_gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
+        # Light 3x3 Gaussian denoise suppresses sensor noise before thresholding
+        # without distorting marker geometry (< 0.2 ms on 640x480).
+        smooth = cv2.GaussianBlur(raw_gray, (3, 3), 0)
 
-        raw_corners, raw_ids = self._detect_raw(gray)
-        candidates: Dict[int, Tuple[np.ndarray, int]] = {}
-        if raw_ids is not None:
-            for c, mid in zip(raw_corners, raw_ids.flatten()):
-                candidates[int(mid)] = (c, int(mid))
+        # Pass 1: fast denoised gray (handles clean + noisy frames directly)
+        candidates = self._detect_mapped(smooth)
 
-        # Optional upscaled center crop for high-altitude small-pixel markers
-        if self._enable_pyramid and not candidates:
-            h, w = gray.shape[:2]
-            up = cv2.resize(gray, (w * 2, h * 2), interpolation=cv2.INTER_LINEAR)
-            up_corners, up_ids = self._detect_raw(up)
-            if up_ids is not None:
-                for c, mid in zip(up_corners, up_ids.flatten()):
-                    if int(mid) not in candidates:
-                        candidates[int(mid)] = (c / 2.0, int(mid))
-
-        # Occlusion recovery: mask out colored foreign objects (leaf/paper) and reconnect lines
+        # Pass 2: local illumination normalization (cancels cast shadows / uneven lighting
+        # that otherwise break OpenCV's per-marker global Otsu bit thresholding)
         if not candidates:
-            hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
+            bg = cv2.GaussianBlur(smooth, (0, 0), 15)
+            norm = cv2.divide(smooth, np.maximum(bg, 1), scale=200)
+            candidates = self._detect_mapped(norm)
+
+        # Pass 3: CLAHE + mild unsharp mask on denoised gray (low contrast / motion blur)
+        if not candidates and self._clahe is not None:
+            eq = self._clahe.apply(smooth)
+            sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 2.0), -0.5, 0)
+            candidates = self._detect_mapped(sharp)
+
+        # Pass 4: optional 2x upscaled pyramid for high-altitude small-pixel markers
+        if not candidates and self._enable_pyramid:
+            h, w = smooth.shape[:2]
+            up = cv2.resize(smooth, (w * 2, h * 2), interpolation=cv2.INTER_LINEAR)
+            candidates = self._detect_mapped(up, scale_divisor=2.0)
+
+        # Pass 5: occlusion recovery for compact colored foreign objects (leaf/paper).
+        # Blur BGR first and cap mask coverage so sensor noise never triggers inpaint.
+        if not candidates:
+            blurred_bgr = cv2.GaussianBlur(bgr_image, (5, 5), 0)
+            hsv = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2HSV)
             occ_mask = (hsv[:, :, 1] > 45).astype(np.uint8) * 255
-            if cv2.countNonZero(occ_mask) > 20:
+            occ_px = cv2.countNonZero(occ_mask)
+            if 20 < occ_px < int(0.35 * occ_mask.size):
                 occ_mask = cv2.dilate(occ_mask, np.ones((5, 5), np.uint8), iterations=1)
-                reconstructed = cv2.inpaint(gray, occ_mask, 5, cv2.INPAINT_TELEA)
-                rec_corners, rec_ids = self._detect_raw(reconstructed)
-                if rec_ids is not None:
-                    for c, mid in zip(rec_corners, rec_ids.flatten()):
-                        candidates[int(mid)] = (c, int(mid))
+                reconstructed = cv2.inpaint(smooth, occ_mask, 5, cv2.INPAINT_TELEA)
+                candidates = self._detect_mapped(reconstructed)
 
         by_pad: Dict[int, List[MarkerDetection]] = {}
         for mid, (corners, _) in candidates.items():
-            if mid not in self._marker_map:
-                continue
             pad_id, scale_type, size_m, offset_xy = self._marker_map[mid]
             obj_pts = _square_object_points(size_m)
             img_pts = corners.reshape(4, 2).astype(np.float32)
 
-            pnp_flag = (
-                cv2.SOLVEPNP_IPPE_SQUARE
-                if hasattr(cv2, "SOLVEPNP_IPPE_SQUARE")
-                else cv2.SOLVEPNP_ITERATIVE
-            )
-            ok, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, camera_matrix, dist_coeffs, flags=pnp_flag)
-            if not ok:
+            ok, rvec, tvec = self._solve_marker_pnp(obj_pts, img_pts, camera_matrix, dist_coeffs)
+            if not ok or rvec is None or tvec is None:
                 continue
 
             # Shift from marker center to pad center in marker frame
             rot_mat, _ = cv2.Rodrigues(rvec)
             marker_to_pad = np.array([[-offset_xy[0]], [-offset_xy[1]], [0.0]], dtype=np.float64)
             pad_tvec = tvec.reshape(3, 1) + rot_mat @ marker_to_pad
+            if not (np.all(np.isfinite(pad_tvec)) and 0.05 < float(pad_tvec[2, 0]) < 25.0):
+                continue
             yaw_cam = math.atan2(rot_mat[1, 0], rot_mat[0, 0])
 
             det = MarkerDetection(

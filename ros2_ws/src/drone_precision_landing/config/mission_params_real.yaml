@@ -74,6 +74,14 @@ mission_state_machine:
     touchdown_altitude_m: 0.55       # Higher handoff than SITL to avoid baro/ground-effect oscillation
     touchdown_timeout_sec: 8.0
     stable_hold_sec: 0.5
+    marker_loss_grace_sec: 0.30      # Coast smoothly over brief frame drops in outdoor flight
+    marker_loss_timeout_sec: 2.0
+    marker_loss_low_alt_timeout_sec: 0.60
+
+    # Static obstacle avoidance in PX4 Local NED (populate site-specific obstacles before flight)
+    static_obstacles_json: "[]"
+    obstacle_safety_margin_m: 0.85
+    obstacle_vertical_margin_m: 0.70
     benchmark_csv_path: "/home/pi/drone_logs/landing_benchmark_real.csv"
     enable_benchmark_log: true
     benchmark_log_dir: "/home/pi/drone_logs/benchmark_logs"

@@ -158,6 +158,7 @@ class VisionNode(Node):
         )
         self._filtered_pose: dict = {}
         self._last_scale: dict = {}
+        self._last_det_time: dict[int, float] = {}
         self.get_logger().info("vision_node initialized.")
 
     def _target_pad_cb(self, msg: Int32) -> None:
@@ -176,6 +177,13 @@ class VisionNode(Node):
         bgr = self._bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         detections = self._detector.detect(bgr, self._camera_matrix, self._dist_coeffs)
 
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        now_s = (
+            stamp_ns * 1e-9
+            if stamp_ns > 0
+            else self.get_clock().now().nanoseconds * 1e-9
+        )
+
         payload = []
         for det in detections:
             x_cam, y_cam, z_cam = det.tvec_cam
@@ -187,8 +195,10 @@ class VisionNode(Node):
             yb = x_cam + self._cam_offset_y
             zb = z_cam + self._cam_offset_z
 
-            # Low-altitude EMA + slew-rate limiter (gentle damping on direct large<->small jumps)
-            if det.pad_id in self._filtered_pose and zb < self._ema_alt_thresh:
+            # Low-altitude EMA + slew-rate limiter (gentle damping on direct large<->small jumps).
+            # Reset stale filter state after > 0.5 s dropout so re-acquisition has zero lag.
+            is_recent = (now_s - self._last_det_time.get(det.pad_id, -1e9)) <= 0.5
+            if det.pad_id in self._filtered_pose and is_recent and zb < self._ema_alt_thresh:
                 px, py, pz = self._filtered_pose[det.pad_id]
                 prev_scale = self._last_scale.get(det.pad_id)
                 hard_jump = (
@@ -210,13 +220,11 @@ class VisionNode(Node):
                     zb = pz + alpha * dz
 
             if self._use_kalman_z:
-                now_s = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-                if now_s <= 0.0:
-                    now_s = self.get_clock().now().nanoseconds * 1e-9
                 zb = self._update_kalman_z(det.pad_id, zb, now_s)
 
             self._filtered_pose[det.pad_id] = (xb, yb, zb)
             self._last_scale[det.pad_id] = det.scale_type
+            self._last_det_time[det.pad_id] = now_s
 
             payload.append(
                 {
@@ -236,13 +244,6 @@ class VisionNode(Node):
                 cv2.putText(
                     bgr, label, tuple(pts[0][0]), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2
                 )
-
-        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-        now_s = (
-            stamp_ns * 1e-9
-            if stamp_ns > 0
-            else self.get_clock().now().nanoseconds * 1e-9
-        )
 
         out = String()
         out.data = json.dumps(

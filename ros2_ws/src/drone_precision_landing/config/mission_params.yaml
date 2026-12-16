@@ -73,6 +73,18 @@ mission_state_machine:
     touchdown_timeout_sec: 10.0      # Safety timeout if hover alignment cannot converge
     blind_descent_on_loss: false
     stable_hold_sec: 0.35
+    marker_loss_grace_sec: 0.30      # Coast smoothly over 1-6 dropped frames before counting loss
+    marker_loss_timeout_sec: 2.0     # Mid-altitude loss timeout before TRANSIT_TO_PAD recovery
+    marker_loss_low_alt_timeout_sec: 0.60
+
+    # Static obstacle avoidance in PX4 Local NED: [[north_m, east_m, radius_m, height_m], ...]
+    # Matches gazebo/worlds/landing_arena.sdf (ENU->NED: N=y_enu, E=x_enu):
+    #   obstacle_center_tower: [5.0, 5.0, 0.60, 5.0]
+    #   obstacle_south_pillar: [2.5, 5.0, 0.35, 4.5]
+    #   obstacle_east_box:     [5.0, 7.5, 0.60, 3.6]
+    static_obstacles_json: "[[5.0, 5.0, 0.60, 5.0], [2.5, 5.0, 0.35, 4.5], [5.0, 7.5, 0.60, 3.6]]"
+    obstacle_safety_margin_m: 0.75
+    obstacle_vertical_margin_m: 0.60
     benchmark_csv_path: "logs/landing_benchmark.csv"
     enable_benchmark_log: true
     benchmark_log_dir: "benchmark_logs"

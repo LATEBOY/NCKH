@@ -12,6 +12,12 @@ from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSProfile, QoSReli
 from std_msgs.msg import String
 
 
+def _px4_topic(base: str, msg_type) -> str:
+    """Append PX4 uXRCE-DDS message version suffix (e.g. _v1) when MESSAGE_VERSION > 0."""
+    ver = int(getattr(msg_type, "MESSAGE_VERSION", 0) or 0)
+    return f"{base}_v{ver}" if ver > 0 else base
+
+
 class LandmarkMapNode(Node):
     """Stores smoothed Local NED (X_i, Y_i) coordinates and GPS reference for pads 1-4."""
 
@@ -40,15 +46,18 @@ class LandmarkMapNode(Node):
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1,
         )
-        self.create_subscription(
-            VehicleLocalPosition, "/fmu/out/vehicle_local_position", self._local_pos_cb, px4_qos
-        )
-        self.create_subscription(
-            VehicleGlobalPosition, "/fmu/out/vehicle_global_position", self._global_pos_cb, px4_qos
-        )
-        self.create_subscription(
-            VehicleAttitude, "/fmu/out/vehicle_attitude", self._attitude_cb, px4_qos
-        )
+        for topic in dict.fromkeys(
+            ("/fmu/out/vehicle_local_position", _px4_topic("/fmu/out/vehicle_local_position", VehicleLocalPosition))
+        ):
+            self.create_subscription(VehicleLocalPosition, topic, self._local_pos_cb, px4_qos)
+        for topic in dict.fromkeys(
+            ("/fmu/out/vehicle_global_position", _px4_topic("/fmu/out/vehicle_global_position", VehicleGlobalPosition))
+        ):
+            self.create_subscription(VehicleGlobalPosition, topic, self._global_pos_cb, px4_qos)
+        for topic in dict.fromkeys(
+            ("/fmu/out/vehicle_attitude", _px4_topic("/fmu/out/vehicle_attitude", VehicleAttitude))
+        ):
+            self.create_subscription(VehicleAttitude, topic, self._attitude_cb, px4_qos)
         self.create_subscription(String, "/vision/detections", self._detections_cb, 10)
 
         self._map_pub = self.create_publisher(String, "/landmark_map/pads", 10)

@@ -121,6 +121,142 @@ def test_concentric_nested_pad_smooth_scale_transition():
         assert abs(det.tvec_cam[2] - z_m) < 0.15
 
 
+def _load_concentric_pad_and_detector():
+    from pathlib import Path
+    import cv2
+
+    pad_path = (
+        Path(__file__).resolve().parents[4]
+        / "gazebo"
+        / "models"
+        / "raruco_pad_1"
+        / "materials"
+        / "textures"
+        / "raruco_pad_1.png"
+    )
+    pad_img = cv2.imread(str(pad_path))
+    assert pad_img is not None, f"Missing generated pad texture: {pad_path}"
+    detector = OpenCVRArUcoDetector(
+        dict_name="DICT_6X6_50",
+        large_ids=[1, 2, 3, 4],
+        small_ids=[11, 12, 13, 14],
+        large_size_m=0.75,
+        small_size_m=0.125,
+        large_offset_xy=(0.0, 0.0),
+        small_offset_xy=(0.0, 0.0),
+    )
+    return pad_img, detector
+
+
+def _render_projected_pad(
+    pad_img: np.ndarray,
+    k: np.ndarray,
+    d: np.ndarray,
+    z_m: float,
+    pitch_deg: float = 0.0,
+    roll_deg: float = 0.0,
+    tx_m: float = 0.0,
+    ty_m: float = 0.0,
+) -> np.ndarray:
+    import math
+    import cv2
+
+    h_pad, w_pad = pad_img.shape[:2]
+    src = np.array(
+        [[0, 0], [w_pad - 1, 0], [w_pad - 1, h_pad - 1], [0, h_pad - 1]],
+        dtype=np.float32,
+    )
+    obj = np.array(
+        [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        dtype=np.float64,
+    )
+    rx, ry = math.radians(pitch_deg), math.radians(roll_deg)
+    rot_x = np.array(
+        [[1.0, 0.0, 0.0], [0.0, math.cos(rx), -math.sin(rx)], [0.0, math.sin(rx), math.cos(rx)]]
+    )
+    rot_y = np.array(
+        [[math.cos(ry), 0.0, math.sin(ry)], [0.0, 1.0, 0.0], [-math.sin(ry), 0.0, math.cos(ry)]]
+    )
+    rvec, _ = cv2.Rodrigues(rot_y @ rot_x)
+    tvec = np.array([[tx_m], [ty_m], [z_m]], dtype=np.float64)
+    pts, _ = cv2.projectPoints(obj, rvec, tvec, k, d)
+    homography = cv2.getPerspectiveTransform(src, pts.reshape(4, 2).astype(np.float32))
+    bg = np.full((480, 640, 3), 140, dtype=np.uint8)
+    interp = cv2.INTER_AREA if z_m > 1.5 else cv2.INTER_LINEAR
+    return cv2.warpPerspective(
+        pad_img, homography, (640, 480), dst=bg, borderMode=cv2.BORDER_TRANSPARENT, flags=interp
+    )
+
+
+def test_detection_under_camera_noise_and_blur():
+    import math
+    import cv2
+
+    pad_img, detector = _load_concentric_pad_and_detector()
+    k, d = _camera_intrinsics()
+    rng = np.random.default_rng(42)
+
+    for z_m in (2.5, 1.15, 0.45):
+        base = _render_projected_pad(pad_img, k, d, z_m=z_m)
+        noisy = np.clip(base.astype(np.float32) + rng.normal(0.0, 25.0, base.shape), 0, 255).astype(
+            np.uint8
+        )
+        mblur = cv2.filter2D(base, -1, np.eye(9, dtype=np.float32) / 9.0)
+        gblur = cv2.GaussianBlur(base, (5, 5), 0)
+
+        for label, frame in (("noisy", noisy), ("motion_blur", mblur), ("gaussian_blur", gblur)):
+            dets = detector.detect(frame, k, d)
+            assert len(dets) == 1, f"Dropped frame under {label} at z={z_m}"
+            err_xy = math.hypot(dets[0].tvec_cam[0], dets[0].tvec_cam[1])
+            assert err_xy < 0.05, f"XY error {err_xy:.3f}m >= 5cm under {label} at z={z_m}"
+
+
+def test_detection_under_wind_tilt_and_cast_shadow():
+    import math
+
+    pad_img, detector = _load_concentric_pad_and_detector()
+    k, d = _camera_intrinsics()
+    yy, xx = np.mgrid[0:480, 0:640]
+    shadow_mask = (xx + yy) > 560
+
+    for z_m, pitch, roll, tx, ty in (
+        (2.0, 20.0, -15.0, 0.20, -0.15),
+        (1.2, 25.0, 15.0, -0.15, 0.10),
+        (0.50, 18.0, -12.0, 0.08, -0.06),
+    ):
+        tilted = _render_projected_pad(
+            pad_img, k, d, z_m=z_m, pitch_deg=pitch, roll_deg=roll, tx_m=tx, ty_m=ty
+        )
+        shaded = tilted.astype(np.float32)
+        shaded[shadow_mask] *= 0.35
+        shaded_u8 = np.clip(shaded, 0, 255).astype(np.uint8)
+
+        for label, frame in (("tilted", tilted), ("tilted_shadow", shaded_u8)):
+            dets = detector.detect(frame, k, d)
+            assert len(dets) == 1, f"Dropped frame under {label} at z={z_m}"
+            err_xy = math.hypot(dets[0].tvec_cam[0] - tx, dets[0].tvec_cam[1] - ty)
+            assert err_xy < 0.05, f"XY error {err_xy:.3f}m >= 5cm under {label} at z={z_m}"
+
+
+def test_low_altitude_transition_with_clipped_large_marker():
+    import math
+
+    pad_img, detector = _load_concentric_pad_and_detector()
+    k, d = _camera_intrinsics()
+
+    # Descend from 2.0 m to 0.25 m slightly off-center so large marker clips at low altitude
+    for z_m in (2.0, 1.4, 1.0, 0.75, 0.50, 0.35, 0.25):
+        tx, ty = 0.12 * z_m, -0.08 * z_m
+        frame = _render_projected_pad(pad_img, k, d, z_m=z_m, pitch_deg=12.0, roll_deg=-8.0, tx_m=tx, ty_m=ty)
+        dets = detector.detect(frame, k, d)
+        assert len(dets) == 1, f"Dropped frame during descent at z={z_m}"
+        assert dets[0].pad_id == 1
+        err_xy = math.hypot(dets[0].tvec_cam[0] - tx, dets[0].tvec_cam[1] - ty)
+        assert err_xy < 0.05, f"XY error {err_xy:.3f}m >= 5cm at z={z_m}"
+        if z_m <= 0.50:
+            assert dets[0].scale_type == "small"
+
+
 def test_target_pad_tracker_handles_temp_loss_recovery_and_switch():
     tracker = TargetPadTracker(target_pad_id=2, temp_lost_timeout_sec=1.5)
     pad1 = {"pad_id": 1, "marker_id": 1, "x_body": 0.1, "y_body": -0.2, "z_body": 1.5, "yaw_cam": 0.0}

@@ -1,6 +1,6 @@
 # 📒 AGENT_MEMORY — Dự án Drone NCKH
 
-> Cập nhật lần cuối: **16/12/2026**
+> Cập nhật lần cuối: **17/12/2026**
 > File này ghi lại toàn bộ ngữ cảnh, quyết định kỹ thuật, và tiến độ dự án.
 
 ---
@@ -11,7 +11,7 @@
 
 - **Tên dự án:** Drone NCKH — Hạ cánh chính xác & Định vị đa bãi đáp (ArUco Nano + RArUco + PX4)
 - **Mục tiêu chính:** Phát triển hệ thống drone tự hành tìm kiếm, lập bản đồ mốc (ID 1–4) và hạ cánh chính xác bằng thị giác đa tỷ lệ (RArUco / ArUco Nano) kết hợp PX4 EKF2/GPS + Offboard ROS 2.
-- **Deadline / Mốc thời gian:** Giai đoạn A2 (Đang triển khai) — Tối ưu độ chính xác hạ cánh (**sai số tâm < 5 cm** ổn định cho cả 4/4 bãi đáp).
+- **Deadline / Mốc thời gian:** Giai đoạn A3 (Hoàn thành kiểm thử SITL gió/nhiễu + vật cản tĩnh; chuẩn bị lắp ráp & bring-up phần cứng thật).
 - **Phần cứng mục tiêu:** Quadcopter PX4 (SITL: `gz_x500_mono_cam_down`), camera RGB đơn hướng xuống (sau này port lên Jetson / Raspberry Pi 5 + Global Shutter).
 - **Stack kỹ thuật:** Ubuntu (22.04 ROS 2 Humble hoặc 24.04 ROS 2 Jazzy) + PX4 v1.15 SITL + Gazebo Harmonic + uXRCE-DDS + Python (`rclpy`) + OpenCV (`cv2.aruco`, `solvePnP`).
 
@@ -165,6 +165,16 @@ d:\DRONE_NCKH\
   - Tốc độ thực tế giảm rõ rệt: `GRID_SEARCH` `vxy_max` `7.46 -> 1.21 m/s` (TB `0.79 m/s`), `ARM_AND_TAKEOFF` `vz_max` `3.19 -> 0.99 m/s`, `TRANSIT_TO_PAD` `vxy_max` `4.19 -> 1.33 m/s`, `VISUAL_APPROACH` `vz_max` `0.82 -> 0.44 m/s`, chạm đất `AUTO.LAND` `0.35 m/s`.
   - **4/4 bãi đáp `SUCCESS` (`touchdown_gated`, 0 retry, 4/4 KPI < 2 cm)**: `Mean err_xy = 0.0101 m (1.01 cm)`, `Max err_xy = 0.0189 m (1.89 cm)` (Pad 1: `1.89 cm`, Pad 2: `1.34 cm`, Pad 3: `0.58 cm`, Pad 4: `0.25 cm`).
 
+### Phiên 9 — 17/12/2026
+- ✅ Triển khai và kiểm thử hoàn chỉnh Giai đoạn A3 trên SITL (giảm `marker_loss_count`, kịch bản gió/nhiễu, thêm vật cản tĩnh & tránh vật cản):
+  - **Thị giác (`aruco_detector.py`, `vision_node.py`, `test_aruco_tracking.py`):** Tinh chỉnh tham số OpenCV 4.6, chuyển sang pipeline tiền xử lý fallback theo tầng nhanh (Gaussian denoise → chuẩn hóa ánh sáng nền → CLAHE + unsharp → 2× pyramid → inpaint che khuất), kiểm tra hợp lệ `solvePnP` + fallback `SOLVEPNP_ITERATIVE`, và reset EMA tầm thấp sau dropout `> 0.5 s`.
+  - **Gazebo & SITL (`landing_arena.sdf`, `x500_mono_cam_down/model.sdf`, `scripts/run_sim.sh`):** Thêm 3 vật cản tĩnh (`obstacle_center_tower`, `obstacle_south_pillar`, `obstacle_east_box`), bật `gz-sim-wind-effects-system` + camera Gaussian noise, bổ sung tùy chọn `--scenario <clean|windy|noisy|stress>`, `--wind`, `--wind-gust`, `--camera-noise`, `--headless`.
+  - **Điều khiển & Tránh vật cản (`mission_state_machine.py`, `landmark_map_node.py`, `mission_params*.yaml`, `test_obstacle_avoidance.py`):** Thêm định tuyến tránh vật cản tĩnh 2D tiếp tuyến (kèm fallback nâng độ cao) cho `GRID_SEARCH`/`TRANSIT_TO_PAD`, lớp bảo vệ vận tốc trong `VISUAL_APPROACH`, cửa sổ grace/coast mất dấu ngắn (`marker_loss_grace_sec: 0.30 s`), và tương thích tự động topic uORB versioned PX4 v1.18 (`_v1`, `_v4`) giữ nguyên tương thích v1.15/v1.16.
+- 📊 Kết quả kiểm thử live SITL (PX4 v1.18 + Gazebo Harmonic + ROS 2 Jazzy) & Unit Test:
+  - `pytest`: **18/18 PASS** (`1.00 s`); `colcon build --packages-select drone_precision_landing`: **PASS** (`1.25 s`).
+  - **Kịch bản `clean`** (3 vật cản tĩnh): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 1.61 cm`, `Max err_xy = 2.44 cm`, **`marker_loss_count = 0`** cả 4 bãi, **0 va chạm** (min clearance `0.912 m` / 7,559 mẫu).
+  - **Kịch bản `stress`** (3 vật cản tĩnh + gió `3.5/2.0 m/s` + gust `1.0` + camera noise `0.035`): **4/4 bãi đáp `SUCCESS` (`MISSION_COMPLETE`)**, `Mean err_xy = 1.98 cm`, `Max err_xy = 3.49 cm`, **`marker_loss_count = 0`** cả 4 bãi, **0 va chạm** (min clearance `0.828 m` / 6,958 mẫu).
+
 ---
 
 ## 🗺️ Roadmap / Việc cần làm tiếp theo
@@ -184,7 +194,7 @@ d:\DRONE_NCKH\
 - [x] Chạy kiểm thử lặp lại nhiều lượt và ghi nhận bảng thống kê sai số 4 bãi đáp (`compare_20261209_025825`: 12/12 lượt, Mean `3.59 cm`, Max `4.85 cm`; `20261216_001706_nested_a2`: Mean `1.01 cm`, Max `1.89 cm`)
 
 ### 🚀 Giai đoạn A3 & Phần cứng thật
-- [ ] Giảm số lần mất dấu marker (`marker_loss_count`) và kiểm thử kịch bản gió / nhiễu trên SITL
+- [x] Giảm số lần mất dấu marker (`marker_loss_count = 0` cả 4/4 bãi), thêm 3 vật cản tĩnh + tránh vật cản, và kiểm thử kịch bản gió / nhiễu (`clean` & `stress`) trên SITL
 - [ ] Lắp ráp & bring-up phần cứng thật theo `REAL_HARDWARE_BRINGUP.md`
 
 ---

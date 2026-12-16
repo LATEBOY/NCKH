@@ -19,6 +19,35 @@
     <plugin name="gz::sim::systems::Sensors" filename="gz-sim-sensors-system">
       <render_engine>ogre2</render_engine>
     </plugin>
+    <plugin name="gz::sim::systems::WindEffects" filename="gz-sim-wind-effects-system">
+      <horizontal>
+        <magnitude>
+          <time_for_rise>5</time_for_rise>
+          <noise type="gaussian">
+            <mean>0.0</mean>
+            <stddev>0.0</stddev>
+          </noise>
+        </magnitude>
+        <direction>
+          <time_for_rise>10</time_for_rise>
+          <noise type="gaussian">
+            <mean>0.0</mean>
+            <stddev>0.0</stddev>
+          </noise>
+        </direction>
+      </horizontal>
+      <vertical>
+        <noise type="gaussian">
+          <mean>0.0</mean>
+          <stddev>0.0</stddev>
+        </noise>
+      </vertical>
+      <force_approximation_scaling_factor>0.15</force_approximation_scaling_factor>
+    </plugin>
+
+    <wind>
+      <linear_velocity>0 0 0</linear_velocity>
+    </wind>
 
     <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
 
@@ -88,5 +117,86 @@
       <name>raruco_pad_4</name>
       <pose>2.5 7.5 0.005 0 0 0</pose>
     </include>
+
+    <!-- Static Obstacles (ENU -> PX4 Local NED: N=y, E=x, height=size_z) -->
+    <!-- 1. Center tower: ENU (5.0, 5.0, 2.5), size (0.8, 0.8, 5.0) -> NED (N=5.0, E=5.0, r=0.60, h=5.0) -->
+    <model name="obstacle_center_tower">
+      <static>true</static>
+      <pose>5.0 5.0 2.5 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.8 0.8 5.0</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.8 0.8 5.0</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.75 0.30 0.15 1</ambient>
+            <diffuse>0.80 0.35 0.18 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 2. South corridor pillar (between Pad 1 & Pad 2): ENU (5.0, 2.5, 2.25), r=0.35, h=4.5 -> NED (N=2.5, E=5.0, r=0.35, h=4.5) -->
+    <model name="obstacle_south_pillar">
+      <static>true</static>
+      <pose>5.0 2.5 2.25 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <cylinder>
+              <radius>0.35</radius>
+              <length>4.5</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <cylinder>
+              <radius>0.35</radius>
+              <length>4.5</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.25 0.45 0.70 1</ambient>
+            <diffuse>0.30 0.50 0.75 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 3. East corridor box (between Pad 2 & Pad 3): ENU (7.5, 5.0, 1.8), size (0.8, 0.8, 3.6) -> NED (N=5.0, E=7.5, r=0.60, h=3.6) -->
+    <model name="obstacle_east_box">
+      <static>true</static>
+      <pose>7.5 5.0 1.8 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.8 0.8 3.6</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.8 0.8 3.6</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.50 1</ambient>
+            <diffuse>0.60 0.60 0.55 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
   </world>
 </sdf>
